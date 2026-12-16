@@ -5,6 +5,10 @@
 #   docker run --rm -p 8080:8080 redacted      # then open http://localhost:8080
 FROM docker.io/nginxinc/nginx-unprivileged:1.27-alpine
 
+LABEL org.opencontainers.image.source="https://github.com/stefannyffenegger/redacted" \
+      org.opencontainers.image.title="redacted" \
+      org.opencontainers.image.description="Browser-only log and config redaction tool"
+
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY index.html /usr/share/nginx/html/
 COPY css/ /usr/share/nginx/html/css/
