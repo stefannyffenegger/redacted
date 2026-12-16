@@ -1,0 +1,25 @@
+# Adjust host, ingressClassName and TLS secret to your cluster.
+# The CSP and other security headers are already set by nginx inside the pod.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: redacted
+  labels:
+    app.kubernetes.io/name: redacted
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - redacted.example.com
+      secretName: redacted-tls
+  rules:
+    - host: redacted.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: redacted
+                port:
+                  name: http

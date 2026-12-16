@@ -30,6 +30,17 @@ docker run --rm -p 8080:8080 redacted   # then open http://localhost:8080
 
 With podman, use `podman build --format docker -t redacted .` to keep the `HEALTHCHECK`.
 
+### Kubernetes
+
+`k8s/` holds a kustomize setup: Namespace (Pod Security `restricted`), Deployment (2 replicas,
+non-root, read-only root filesystem, all capabilities dropped), Service, PodDisruptionBudget,
+a NetworkPolicy with no egress, and an Ingress. Push the image to a registry, set the image
+in `k8s/kustomization.yaml` and the host in `k8s/ingress.yaml`, then:
+
+```sh
+kubectl apply -k k8s/
+```
+
 ## Features
 
 - **Auto-detection**, each detector can be toggled:
