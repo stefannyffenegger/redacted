@@ -1,0 +1,20 @@
+# Only inbound HTTP on 8080; no egress at all. The app serves static files and
+# never needs to reach anything (redaction happens in the user's browser).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redacted
+  labels:
+    app.kubernetes.io/name: redacted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redacted
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: 8080
+          protocol: TCP
+  egress: []
