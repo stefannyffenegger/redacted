@@ -217,6 +217,68 @@
     eq(R.render.rows(t, r, idx, 0, 1, 1000), R.render.rows(t, r, idx, 0, 1));
   });
 
+  test('packed mapping reads like the array form', () => {
+    const r = R.redact(bigSample);
+    const p = R.render.packMapping(r.mapping);
+    const M = R.render.mapping;
+    eq(M.size(p), r.mapping.length);
+    eq(M.objects(p), r.mapping);
+    eq(r.mapping.map((m, i) => [M.type(p, i), M.value(p, i), M.placeholder(p, i), M.count(p, i)]), r.mapping.map(m => [m.type, m.value, m.placeholder, m.count]));
+    const c = R.render.compact(Object.assign({}, r, { mapping: p }));
+    eq(R.render.rows(bigSample, c, R.render.lineIndex(bigSample, c), 0, 9), R.render.sideBySide(bigSample, r));
+    eq(M.size(R.render.packMapping([])), 0);
+  });
+
+  // ---- streaming -----------------------------------------------------------
+  // Streamed output must equal redact() on the whole text, whatever the window and chunk sizes.
+  const streamSample = [
+    'host: api01.prod.acme-corp.internal and api01 again',
+    'name: DB_PASSWORD', '  value: s3cr3tVal', 'echo s3cr3tVal 10.20.30.40 web01.corp.local WEB01',
+    '-----BEGIN RSA PRIVATE KEY-----', 'MIIEpAIBAAKCAQEA1c7+9z5Pad7OejecsQ0bu3aumq7nY0fKfGiDZoMnlBQ3t1Kq', '-----END RSA PRIVATE KEY-----',
+    'İstanbul acme ACME 00-1a-2b-3c-4d-5e and 00:1A:2B:3C:4D:5E', 'user=jane.doe@acme-corp.com path=/home/jdoe/x token=abcDEF123456',
+  ].join('\n');
+  const streamText = Array.from({ length: 12 }, (_, i) => streamSample.replace(/10\.20\.30\.40/, '10.20.30.' + i)).join('\r\n');
+  const same = (opts, sizes, chunk) => {
+    const a = R.redact(streamText, opts);
+    const b = R.stream.redactText(streamText, opts, sizes, chunk);
+    eq(b.text, a.text, 'text');
+    eq(b.mapping, a.mapping, 'mapping');
+    eq(b.counts, a.counts, 'counts');
+  };
+  test('stream equals redact() with tiny windows and chunks', () => {
+    for (const sizes of [{ window: 300, overlap: 256 }, { window: 700, overlap: 400 }]) {
+      for (const chunk of [1, 13, 4096]) same(undefined, sizes, chunk);
+    }
+  });
+  test('stream equals redact() with options', () => {
+    const sizes = { window: 400, overlap: 300 };
+    same({ propagate: false }, sizes, 50);
+    same({ shortHosts: false, template: '[{TYPE}-{N}]' }, sizes, 50);
+    same({ terms: [{ value: 'acme', type: 'ORG' }], customRules: [{ id: 'custom-0', pattern: 'api(?<v>\\d+)', type: 'API' }] }, sizes, 50);
+  });
+  test('stream passes and edge cases', () => {
+    eq(R.stream.create({ propagate: false }).passes, 1);
+    eq(R.stream.create().passes, 2);
+    eq(R.stream.redactText('').text, '');
+    eq(R.stream.redactText('10.0.0.1').text, '<IP_1>');
+    eq(R.stream.redactText('a\n', undefined, { window: 2, overlap: 1 }, 1).text, 'a\n');
+    let threw = false;
+    try { R.stream.create(undefined, { window: 10, overlap: 10 }); } catch (e) { threw = true; }
+    ok(threw, 'overlap >= window accepted');
+  });
+  test('stream reports spans with output positions', () => {
+    const spans = [];
+    const s = R.stream.create({ onSpan: x => spans.push(x) }, { window: 300, overlap: 256 });
+    let out = '';
+    for (let p = 1; p <= s.passes; p++) { s.begin(); out = s.write(streamText) + s.end(); }
+    const full = R.redact(streamText);
+    eq(spans.map(x => [x.origStart, x.origEnd, x.redStart, x.redEnd, x.placeholder]), full.spans.map(x => [x.origStart, x.origEnd, x.redStart, x.redEnd, x.placeholder]));
+    ok(spans.every(x => out.slice(x.redStart, x.redEnd) === x.placeholder), 'redStart/redEnd');
+  });
+  test('terms keep their position after characters whose lowercase is longer', () => {
+    eq(R.redact('İstanbul İ acme and ACME', { terms: [{ value: 'acme', type: 'ORG' }] }).text, 'İstanbul İ <ORG_1> and <ORG_1>');
+  });
+
   // ---- filenames ---------------------------------------------------------
   test('filenames', () => {
     eq([
