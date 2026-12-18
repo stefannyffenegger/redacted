@@ -68,12 +68,89 @@
 
   const state = {
     text: '',
+    version: 0,         // bumped whenever the text changes
     fileName: null,
-    result: null,
+    result: null,       // compact spans + line index, see render.js
+    resultVersion: -1,  // text version state.result belongs to
+    busy: false,
     gridDirty: true,
     tab: 'input',
   };
   let settings = loadSettings();
+
+  // Size thresholds, in characters.
+  const SYNC_MAX = 2e5;          // up to this, redact on the main thread (no worker round trip)
+  const BOX_MAX = 5e6;           // above this, the text is not put into a textarea
+  const VIRTUAL_MIN_LINES = 3000; // above this (or VIRTUAL_MIN_CHARS), the grid renders only visible rows
+  const VIRTUAL_MIN_CHARS = 1e6;
+  const LINE_CAP = 4000;         // characters shown per column and line in the windowed grid
+
+  const mb = n => (n / 1048576).toFixed(n < 10 * 1048576 ? 1 : 0) + ' MB';
+
+  // The document's result, or null while it is still being computed for new text.
+  function current() {
+    return state.result && state.resultVersion === state.version ? state.result : null;
+  }
+
+  // ---------------------------------------------------------------- worker
+  // One worker per kind of job. Starting a job cancels the previous one of that kind by
+  // terminating its worker. If workers are unavailable (Chrome blocks them on file:// pages),
+  // jobs reject with {fallback: true} and the caller runs on the main thread.
+  let workersOk = typeof Worker === 'function';
+  function makeJob() {
+    let w = null;
+    let ready = false;
+    let seq = 0;
+    let pending = null;
+    function settle(fn, value) { const p = pending; pending = null; if (p) p[fn](value); }
+    function spawn() {
+      try {
+        w = new Worker('js/worker.js');
+      } catch (e) {
+        workersOk = false;
+        return false;
+      }
+      ready = false;
+      w.onmessage = e => {
+        if (e.data.ready) { ready = true; return; }
+        if (!pending || e.data.id !== pending.id) return;
+        if (e.data.ok) settle('resolve', e.data.result);
+        else settle('reject', new Error(e.data.error));
+      };
+      w.onerror = e => {
+        e.preventDefault();
+        if (!ready) workersOk = false; // failed to load: never try again
+        w.terminate();
+        w = null;
+        settle('reject', ready ? new Error(e.message || 'worker failed (out of memory?)') : { fallback: true });
+      };
+      return true;
+    }
+    return {
+      run(msg) {
+        this.cancel();
+        if (!workersOk || (!w && !spawn())) return Promise.reject({ fallback: true });
+        const id = ++seq;
+        return new Promise((resolve, reject) => {
+          pending = { id, resolve, reject };
+          w.postMessage(Object.assign({ id }, msg));
+        });
+      },
+      cancel() {
+        if (!pending) return;
+        w.terminate();
+        w = null;
+        settle('reject', { cancelled: true });
+      },
+    };
+  }
+  const jobs = { redact: makeJob(), restore: makeJob() };
+
+  function redactSync(text, opts) {
+    const result = R.render.compact(R.redact(text, opts));
+    result.index = R.render.lineIndex(text, result);
+    return result;
+  }
 
   function isEnabled(rule) {
     return rule.id in settings.enabled ? settings.enabled[rule.id] : rule.enabled;
@@ -98,22 +175,79 @@
     timer = setTimeout(run, state.text.length > 1e6 ? 500 : 150);
   }
 
+  let runSeq = 0;
+  let busyTimer = null;
+  function setBusy(on, t0) {
+    state.busy = on;
+    clearInterval(busyTimer);
+    $('btnCancel').hidden = !on;
+    if (on) {
+      const tick = () => { $('status').textContent = `processing ${mb(state.text.length)}… ${Math.round((performance.now() - t0) / 1000)} s`; };
+      tick();
+      busyTimer = setInterval(tick, 1000);
+    }
+    renderEmpty();
+  }
+
   function run() {
     clearTimeout(timer);
+    timer = null;
+    const seq = ++runSeq;
+    const text = state.text;
+    const version = state.version;
+    const opts = options();
     const t0 = performance.now();
-    state.result = R.redact(state.text, options());
+    const done = result => { if (seq === runSeq) finish(result, version, t0); };
+    if (text.length <= SYNC_MAX) {
+      jobs.redact.cancel();
+      return done(redactSync(text, opts));
+    }
+    setBusy(true, t0);
+    if (current() === null) { state.gridDirty = true; renderGrid(); }
+    const local = () => setTimeout(() => { if (seq === runSeq) done(redactSync(text, opts)); }, 30); // let "processing" paint first
+    if (!workersOk) return local();
+    const msg = Object.assign({}, opts, { ruleIds: opts.rules.map(r => r.id) });
+    delete msg.rules;
+    jobs.redact.run({ op: 'redact', text, options: msg }).then(done, err => {
+      if (seq !== runSeq || err.cancelled) return;
+      if (err.fallback) return local();
+      setBusy(false);
+      $('status').textContent = 'failed: ' + err.message;
+    });
+  }
+
+  function cancelRun() {
+    runSeq++;
+    jobs.redact.cancel();
+    setBusy(false);
+    $('status').textContent = 'cancelled';
+  }
+
+  function finish(result, version, t0) {
     const ms = Math.round(performance.now() - t0);
+    setBusy(false);
+    state.result = result;
+    state.resultVersion = version;
     state.gridDirty = true;
-    $('output').value = state.result.text;
-    if (state.tab === 'compare') renderGrid();
+    setBox($('output'), result.text, `The redacted output is ${mb(result.text.length)}, too large to show here. Use Download or Copy, or review it in Side by side.`);
+    renderGrid();
     renderCounts();
     renderMapping();
     renderCustom();
-    const lines = state.text ? state.text.split('\n').length : 0;
-    const n = state.result.spans.length;
-    $('stats').textContent = state.text ? `${lines.toLocaleString()} lines · ${n.toLocaleString()} redactions · ${state.result.mapping.length.toLocaleString()} unique values` : '';
-    $('status').textContent = state.text ? `processed in ${ms} ms` : '';
+    const lines = state.text ? result.index.count : 0;
+    const n = result.spans.length;
+    $('stats').textContent = state.text ? `${lines.toLocaleString()} lines · ${n.toLocaleString()} redactions · ${result.mapping.length.toLocaleString()} unique values` : '';
+    $('status').textContent = state.text ? `processed in ${ms.toLocaleString()} ms` : '';
     if (!restore.loaded) runRestore();
+  }
+
+  // Shows text in a textarea, or (when it is too large for one) leaves it empty with a note.
+  function setBox(ta, text, note) {
+    if (ta.dataset.placeholder === undefined) ta.dataset.placeholder = ta.placeholder;
+    const big = text.length > BOX_MAX;
+    ta.value = big ? '' : text;
+    ta.placeholder = big ? note : ta.dataset.placeholder;
+    ta.classList.toggle('big', big);
   }
 
   // ---------------------------------------------------------------- restore
@@ -121,10 +255,18 @@
   const restore = {
     loaded: null,   // {name, entries} from a mapping file; null = use the current document's mapping
     fileName: null, // name of an opened redacted file, for the download name
+    big: null,      // an opened file too large for the textarea
+    output: '',     // restored text
+    seq: 0,
   };
 
+  function restoreInput() {
+    return restore.big !== null ? restore.big : $('restoreInput').value;
+  }
+
   function restoreEntries() {
-    return restore.loaded ? restore.loaded.entries : (state.result ? state.result.mapping : []);
+    const r = current();
+    return restore.loaded ? restore.loaded.entries : (r ? r.mapping : []);
   }
 
   function runRestore() {
@@ -132,16 +274,31 @@
     const n = `${entries.length.toLocaleString()} ${entries.length === 1 ? 'entry' : 'entries'}`;
     $('restoreSource').textContent = restore.loaded ? `${restore.loaded.name} (${n})` : `current document (${n})`;
     $('btnMapCurrent').hidden = !restore.loaded;
-    const input = $('restoreInput').value;
+    const input = restoreInput();
     const status = $('restoreStatus');
+    const seq = ++restore.seq;
+    jobs.restore.cancel();
     if (!input) {
-      $('restoreOutput').value = '';
+      showRestored({ text: '', count: 0, used: [], unresolved: [] });
       status.textContent = entries.length ? '' : 'No mapping yet: load an exported mapping file, or redact a document first.';
       status.classList.remove('warn');
       return;
     }
-    const r = R.restore(input, entries);
-    $('restoreOutput').value = r.text;
+    if (input.length <= SYNC_MAX || !workersOk) return showRestored(R.restore(input, entries));
+    status.textContent = `restoring ${mb(input.length)}…`;
+    status.classList.remove('warn');
+    jobs.restore.run({ op: 'restore', text: input, entries }).then(r => { if (seq === restore.seq) showRestored(r); }, err => {
+      if (seq !== restore.seq || err.cancelled) return;
+      if (err.fallback) return showRestored(R.restore(input, entries));
+      status.textContent = 'restore failed: ' + err.message;
+    });
+  }
+
+  function showRestored(r) {
+    const status = $('restoreStatus');
+    restore.output = r.text;
+    setBox($('restoreOutput'), r.text, `The restored text is ${mb(r.text.length)}, too large to show here. Use Download or Copy.`);
+    if (!restoreInput()) return;
     let msg = `${r.count.toLocaleString()} placeholders restored (${r.used.length.toLocaleString()} distinct)`;
     if (r.unresolved.length) {
       const list = r.unresolved.slice(0, 8).join(', ') + (r.unresolved.length > 8 ? ', …' : '');
@@ -175,18 +332,163 @@
       } catch (e) { /* not a mapping: restore it as a document */ }
     }
     restore.fileName = file.name;
-    $('restoreInput').value = text;
+    restore.big = text.length > BOX_MAX ? text : null;
+    setBox($('restoreInput'), text, `${file.name} (${mb(text.length)}) is loaded but too large to show here. Type or paste to replace it.`);
     runRestore();
     toast(`Loaded ${file.name}`);
   }
 
+  // ---------------------------------------------------------------- grid
+  // Small documents are rendered whole. Large ones are virtual: a spacer gives the scroll height
+  // and only the rows around the viewport are in the DOM. Rows wrap, so heights are estimated from
+  // the character counts per line (the font is monospace). Browsers cap element heights at a few
+  // million pixels, so past MAX_PX the scroll position maps proportionally onto the document.
+  const MAX_PX = 8e6;
+  const OVERSCAN = 40;
+  const view = { on: false, prefix: null, base: 0, lineH: 0, cpr: 0, from: 0, to: 0, total: 0, space: 0, width: 0 };
+
+  const emptyHtml = $('empty').innerHTML;
+  function renderEmpty() {
+    $('empty').innerHTML = state.busy && !current() ? 'Processing…' : emptyHtml;
+  }
+
   function renderGrid() {
-    if (!state.gridDirty || !state.result) return;
+    if (state.tab !== 'compare' || !state.gridDirty) return;
     const grid = $('grid');
-    const top = grid.scrollTop;
-    grid.innerHTML = state.text ? R.render.sideBySide(state.text, state.result) : '';
-    grid.scrollTop = top;
+    const r = current();
     state.gridDirty = false;
+    renderEmpty();
+    if (!r || !state.text) {
+      view.on = false;
+      grid.classList.remove('virtual');
+      grid.innerHTML = '';
+      return;
+    }
+    const top = grid.scrollTop;
+    const anchor = view.on ? lineAt(virtualTop()) : -1;
+    view.on = r.index.count > VIRTUAL_MIN_LINES || state.text.length > VIRTUAL_MIN_CHARS;
+    grid.classList.toggle('virtual', view.on);
+    if (!view.on) {
+      grid.innerHTML = R.render.rows(state.text, r, r.index, 0, r.index.count);
+      grid.scrollTop = top;
+      return;
+    }
+    grid.innerHTML = '<div class="vspace"><div class="vwin"></div></div>';
+    layout();
+    scrollToLine(anchor === -1 ? 0 : Math.min(anchor, r.index.count - 1), anchor === -1 ? top : null);
+  }
+
+  // Measures row metrics and estimates every row's height.
+  function layout() {
+    const grid = $('grid');
+    const win = grid.querySelector('.vwin');
+    const r = current();
+    win.innerHTML = '<div class="row"><span class="ln">1</span><span class="o">x</span><span class="ln">1</span><span class="r">x</span></div>';
+    const row = win.firstChild;
+    const col = row.children[1];
+    const probe = document.createElement('span');
+    probe.textContent = 'x'.repeat(200);
+    probe.style.whiteSpace = 'pre';
+    col.appendChild(probe);
+    const charW = probe.getBoundingClientRect().width / 200;
+    probe.remove();
+    col.innerHTML = '<mark class="hl p0 o">x</mark>';
+    const markExtra = Math.max(0, col.firstChild.getBoundingClientRect().width - charW); // highlight padding
+    const cs = getComputedStyle(col);
+    const contentW = col.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    view.base = row.getBoundingClientRect().height;
+    view.lineH = parseFloat(cs.lineHeight) || view.base;
+    view.cpr = Math.max(1, Math.floor(contentW / charW + 1e-3));
+    view.width = grid.clientWidth;
+    const idx = r.index;
+    const n = idx.count;
+    const prefix = new Float64Array(n + 1);
+    const shown = len => len > LINE_CAP ? LINE_CAP + R.render.MORE_CHARS : len;
+    const fit = view.cpr * charW;
+    const wrapped = (len, marks) => Math.ceil((shown(len) * charW + marks * markExtra) / fit - 1e-6);
+    for (let i = 0; i < n; i++) {
+      const lines = Math.max(1, wrapped(idx.oLen[i], idx.marks[i]), wrapped(idx.rLen[i], idx.marks[i]));
+      prefix[i + 1] = prefix[i] + view.base + (lines - 1) * view.lineH;
+    }
+    view.prefix = prefix;
+    view.total = prefix[n];
+    view.space = Math.min(view.total, MAX_PX);
+    grid.firstChild.style.height = view.space + 'px';
+    view.from = view.to = 0;
+  }
+
+  function scrollMax() { return Math.max(0, view.space - $('grid').clientHeight); }
+  // Document offset (px) at the top of the viewport.
+  function virtualTop() {
+    const st = $('grid').scrollTop;
+    const max = scrollMax();
+    return view.total > view.space && max > 0 ? st / max * Math.max(0, view.total - $('grid').clientHeight) : st;
+  }
+  function lineAt(y) {
+    const p = view.prefix;
+    let lo = 0;
+    let hi = p.length - 2;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (p[mid] <= y) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+  function scrollToLine(i, scrollTop) {
+    const grid = $('grid');
+    if (scrollTop !== null && scrollTop !== undefined) grid.scrollTop = scrollTop;
+    else {
+      const y = view.prefix[i];
+      const docMax = Math.max(0, view.total - grid.clientHeight);
+      grid.scrollTop = view.total > view.space && docMax > 0 ? y / docMax * scrollMax() : y;
+    }
+    paint(true);
+  }
+
+  function paint(force) {
+    const r = current();
+    if (!view.on || !r) return;
+    const grid = $('grid');
+    const n = r.index.count;
+    const vh = grid.clientHeight;
+    const vt = virtualTop();
+    const first = lineAt(vt);
+    let last = first;
+    while (last < n && view.prefix[last] < vt + vh) last++;
+    const scaled = view.total > view.space;
+    const margin = OVERSCAN >> 1;
+    if (!force && !scaled && first >= view.from + (view.from ? margin : 0) && last <= view.to - (view.to < n ? margin : 0)) return;
+    const from = Math.max(0, first - OVERSCAN);
+    const to = Math.min(n, last + OVERSCAN);
+    const win = grid.querySelector('.vwin');
+    win.innerHTML = R.render.rows(state.text, r, r.index, from, to, LINE_CAP);
+    win.style.transform = `translateY(${grid.scrollTop - (vt - view.prefix[from])}px)`;
+    view.from = from;
+    view.to = to;
+    correctHeights(win, from);
+  }
+
+  // Estimates can be a line off (the browser won't start a wrapped line with some punctuation):
+  // replace them with the measured heights of the rendered rows. Rows above the window keep
+  // their offsets, so the window does not move.
+  function correctHeights(win, from) {
+    const p = view.prefix;
+    const fixes = [];
+    for (let q = 0; q < win.children.length; q++) {
+      const n = from + q;
+      const d = win.children[q].getBoundingClientRect().height - (p[n + 1] - p[n]);
+      if (Math.abs(d) > 0.5) fixes.push(n, d);
+    }
+    if (!fixes.length) return;
+    let acc = 0;
+    let f = 0;
+    for (let i = fixes[0] + 1; i < p.length; i++) {
+      while (f < fixes.length && fixes[f] + 1 === i) { acc += fixes[f + 1]; f += 2; }
+      p[i] += acc;
+    }
+    view.total = p[p.length - 1];
+    view.space = Math.min(view.total, MAX_PX);
+    $('grid').firstChild.style.height = view.space + 'px';
   }
 
   // ---------------------------------------------------------------- sidebar
@@ -313,8 +615,9 @@
 
   function setText(text, fileName) {
     state.text = text;
+    state.version++;
     state.fileName = fileName || null;
-    $('input').value = text;
+    setBox($('input'), text, `${fileName || 'The text'} (${mb(text.length)}) is loaded but too large to show here. Review it in Side by side, or type or paste here to replace it.`);
     $('fileName').textContent = fileName || 'pasted snippet';
     $('fileName').title = fileName ? 'Saves as ' + R.redactedFilename(fileName) : 'Saves as snippet.redacted.txt';
     run();
@@ -322,7 +625,7 @@
 
   async function openFile(file) {
     if (!file) return;
-    if (file.size > 50 * 1024 * 1024 && !confirm(`${file.name} is ${(file.size / 1048576).toFixed(0)} MB. Processing it may be slow. Continue?`)) return;
+    if (file.size > 300 * 1048576 && !confirm(`${file.name} is ${mb(file.size)}. Files this large may run out of memory in the browser. Continue?`)) return;
     const text = await file.text();
     if (text.slice(0, 8192).includes('\u0000') && !confirm(`${file.name} looks like a binary file. Open it anyway?`)) return;
     setText(text, file.name);
@@ -347,7 +650,8 @@
   }
 
   function showSpanInfo(i, el) {
-    const s = state.result.spans[i];
+    const r = current();
+    const s = r && R.render.span(state.text, r, i);
     if (!s) return;
     const how = s.ruleId === 'propagated' ? 'other occurrence of a detected value'
       : s.ruleId === 'term' ? 'term list'
@@ -429,13 +733,32 @@
 
   // ---------------------------------------------------------------- events
   $('input').addEventListener('input', e => {
+    if (e.target.classList.contains('big')) return setText(e.target.value, null); // typed over a large file
     state.text = e.target.value;
+    state.version++;
     schedule();
   });
   $('input').addEventListener('paste', () => {
     // A paste into an empty box jumps straight to the comparison.
-    if (!$('input').value) setTimeout(() => { state.text = $('input').value; run(); setTab('compare'); }, 0);
+    if (!$('input').value) setTimeout(() => { setText($('input').value, null); setTab('compare'); }, 0);
   });
+  $('btnCancel').addEventListener('click', cancelRun);
+
+  const gridEl = $('grid');
+  let paintQueued = false;
+  gridEl.addEventListener('scroll', () => {
+    if (!view.on || paintQueued) return;
+    paintQueued = true;
+    requestAnimationFrame(() => { paintQueued = false; paint(false); });
+  });
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => {
+      if (!view.on || !current() || gridEl.clientWidth === view.width || !gridEl.clientWidth) return;
+      const anchor = lineAt(virtualTop());
+      layout();
+      scrollToLine(anchor);
+    }).observe(gridEl);
+  }
 
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setTab(t.dataset.tab)));
 
@@ -462,7 +785,12 @@
   });
 
   // Restore tab
-  $('restoreInput').addEventListener('input', () => { restore.fileName = null; runRestore(); });
+  $('restoreInput').addEventListener('input', e => {
+    restore.fileName = null;
+    restore.big = null;
+    e.target.classList.remove('big');
+    runRestore();
+  });
   $('mapInput').addEventListener('change', async e => {
     const f = e.target.files[0];
     e.target.value = '';
@@ -473,26 +801,28 @@
   // Toolbar buttons live in each tab and act on that tab's content.
   async function doCopy() {
     if (state.tab === 'restore') {
-      if (!$('restoreOutput').value) return toast('Nothing to copy');
-      await copyText($('restoreOutput').value);
+      if (!restore.output) return toast('Nothing to copy');
+      await copyText(restore.output);
       return toast('Restored text copied');
     }
-    if (!state.result || !state.text) return toast('Nothing to copy');
-    await copyText(state.result.text);
+    if (!state.text) return toast('Nothing to copy');
+    if (!current()) return toast('Still processing…');
+    await copyText(current().text);
     toast('Redacted text copied');
   }
 
   // Ctrl+S also lands here: restored text on the Restore tab, the redacted document everywhere else.
   function doDownload() {
     if (state.tab === 'restore') {
-      if (!$('restoreOutput').value) return toast('Nothing to download');
+      if (!restore.output) return toast('Nothing to download');
       const name = R.restoredFilename(restore.fileName);
-      download(name, $('restoreOutput').value);
+      download(name, restore.output);
       return toast('Saved ' + name);
     }
-    if (!state.result || !state.text) return toast('Nothing to download');
+    if (!state.text) return toast('Nothing to download');
+    if (!current()) return toast('Still processing…');
     const name = R.redactedFilename(state.fileName);
-    download(name, state.result.text);
+    download(name, current().text);
     toast('Saved ' + name);
   }
 
@@ -627,20 +957,20 @@
   $('mapFilter').addEventListener('input', renderMapping);
 
   function confirmMappingExport() {
-    if (!state.result || !state.result.mapping.length) { toast('No mapping yet'); return false; }
+    if (!current() || !current().mapping.length) { toast('No mapping yet'); return false; }
     return confirm('The mapping contains the ORIGINAL sensitive values. Do not share it together with the redacted file.\n\nExport anyway?');
   }
   const baseName = () => R.redactedFilename(state.fileName).replace(/\.[^.]*$/, '');
   $('btnMapJson').addEventListener('click', () => {
     if (!confirmMappingExport()) return;
     const out = {};
-    for (const m of state.result.mapping) out[m.placeholder] = { type: m.type, original: m.value, count: m.count };
+    for (const m of current().mapping) out[m.placeholder] = { type: m.type, original: m.value, count: m.count };
     download(baseName() + '.mapping.json', JSON.stringify(out, null, 2), 'application/json');
   });
   $('btnMapCsv').addEventListener('click', () => {
     if (!confirmMappingExport()) return;
     const q = v => '"' + String(v).replace(/"/g, '""') + '"';
-    const lines = ['placeholder,type,original,count'].concat(state.result.mapping.map(m => [q(m.placeholder), q(m.type), q(m.value), m.count].join(',')));
+    const lines = ['placeholder,type,original,count'].concat(current().mapping.map(m => [q(m.placeholder), q(m.type), q(m.value), m.count].join(',')));
     download(baseName() + '.mapping.csv', lines.join('\r\n'), 'text/csv;charset=utf-8');
   });
 
@@ -677,5 +1007,5 @@
   renderSettingsForm();
   run();
   if (location.hash === '#sample') { setText(SAMPLE, 'sample-app.log'); setTab('compare'); }
-  R.app = { setText, setTab, state, run, restore, runRestore, loadMapping };
+  R.app = { setText, setTab, state, run, restore, runRestore, loadMapping, current, view, cancelRun };
 })(window.Redacted = window.Redacted || {});

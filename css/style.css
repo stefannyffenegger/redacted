@@ -107,6 +107,7 @@ body.no-sidebar .sidebar { display: none; }
   flex: 1; resize: none; border: 0; outline: none; padding: 12px 16px; margin: 0;
   font: 13px/1.5 var(--mono); background: var(--bg); color: var(--text); tab-size: 4; white-space: pre; overflow: auto;
 }
+.panel textarea.big::placeholder { white-space: pre-wrap; color: var(--text); opacity: .8; }
 
 /* ---- per-tab toolbar ---- */
 .panel-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 12px; font-size: 13px; border-bottom: 1px solid var(--border); background: var(--surface); }
@@ -138,6 +139,11 @@ body.no-sidebar .sidebar { display: none; }
 .row.changed > .o, .row.changed > .r { background: var(--row-changed); }
 .row.cont > .r { background: var(--cont); }
 .grid.wrap-off .row > span { white-space: pre; word-break: normal; }
+/* Large documents: only the rows around the viewport exist; .vspace provides the scroll height. */
+.grid.virtual { overflow-x: hidden; }
+.vspace { position: relative; overflow: hidden; }
+.vwin { position: absolute; top: 0; left: 0; right: 0; will-change: transform; }
+.more { color: var(--muted); font-style: italic; user-select: none; }
 
 mark.hl { border-radius: 3px; padding: 0 1px; cursor: pointer; }
 mark.o { text-decoration: line-through; text-decoration-color: currentColor; text-decoration-thickness: 1px; }
@@ -149,7 +155,7 @@ mark.hl:hover, mark.hl.focus { outline: 2px solid currentColor; }
 .p6 { background: var(--p6); color: var(--p6f); } .p7 { background: var(--p7); color: var(--p7f); }
 
 /* ---- status bar ---- */
-.statusbar { display: flex; gap: 16px; padding: 4px 12px; font-size: 12px; border-top: 1px solid var(--border); background: var(--surface); }
+.statusbar { display: flex; gap: 16px; align-items: center; padding: 4px 12px; font-size: 12px; border-top: 1px solid var(--border); background: var(--surface); }
 .badge.ok { color: var(--ok); }
 
 /* ---- sidebar ---- */
