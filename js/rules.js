@@ -116,7 +116,9 @@
     },
     {
       id: 'kv-secret', group: 'Secrets', name: 'password= / secret: / token= / api_key …', type: 'SECRET', priority: 85, enabled: true,
-      pattern: '[\\w.-]*?(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?|auth)["\']?[ \\t]*[=:][ \\t]*["\']?(\\$\\{[^}\\s]*\\}|[^\\s"\',;}]+)',
+      // The lookbehind only starts matches at the beginning of a word (the lazy prefix would reach it
+      // anyway); without it the prefix is retried from every character, which is slow on large files.
+      pattern: '(?<![\\w.-])[\\w.-]*?(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?|auth)["\']?[ \\t]*[=:][ \\t]*["\']?(\\$\\{[^}\\s]*\\}|[^\\s"\',;}]+)',
       flags: 'i', capture: 1,
       validate: v => !NOT_SECRET.test(v),
     },
@@ -129,11 +131,13 @@
     // ---- Network -------------------------------------------------------
     {
       id: 'ipv4', group: 'Network', name: 'IPv4 addresses (incl. CIDR)', type: 'IP', priority: 80, enabled: true,
-      pattern: `(?<![\\d.])${IPV4}(?:/(?:3[0-2]|[12]?\\d))?(?!\\.?\\d)`,
+      // The lookahead is implied by the address; it lets the engine skip most digits quickly.
+      pattern: `(?<![\\d.])(?=\\d{1,3}\\.)${IPV4}(?:/(?:3[0-2]|[12]?\\d))?(?!\\.?\\d)`,
     },
     {
       id: 'ipv6', group: 'Network', name: 'IPv6 addresses', type: 'IPV6', priority: 79, enabled: true,
-      pattern: `(?<![\\w:.])${IPV6}(?:/\\d{1,3})?(?![\\w:])`,
+      // Every form starts with up to four hex digits and a colon: checked first, for speed.
+      pattern: `(?<![\\w:.])(?=[0-9A-Fa-f]{0,4}:)${IPV6}(?:/\\d{1,3})?(?![\\w:])`,
       // Require at least two hex groups so things like "a::" are ignored.
       validate: v => v.split('/')[0].split(/:+/).filter(Boolean).length >= 2,
     },
