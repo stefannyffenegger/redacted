@@ -104,11 +104,18 @@
   }
 
   // Finds literal terms case-insensitively (substring match: over-redacting is the safe side).
+  // Lowercase that keeps every character's position: characters whose lowercase form is longer
+  // (e.g. "İ" -> "i̇") are left as they are, so offsets in the result match the original.
+  function lowerSameLength(s) {
+    return s.toLowerCase().length === s.length ? s.toLowerCase()
+      : s.replace(/[A-Z]|[^\x00-\x7f]/g, c => { const l = c.toLowerCase(); return l.length === 1 ? l : c; });
+  }
+
   function collectTerms(text, lower, terms, out) {
     for (const t of terms) {
       const value = String(t.value || '').trim();
       if (!value) continue;
-      const needle = value.toLowerCase();
+      const needle = lowerSameLength(value);
       let i = lower.indexOf(needle);
       while (i !== -1) {
         out.push({ start: i, end: i + needle.length, value: text.slice(i, i + needle.length), type: t.type || 'CUSTOM', priority: 99, ruleId: 'term', ci: true });
@@ -131,14 +138,27 @@
     }
   }
 
-  function redact(text, options) {
+  /*
+   * The engine in steps, shared by redact() (whole text) and stream.js (windows of a large file):
+   *   prepare(options)             compile rules, allowlist, template once
+   *   detect(ctx, text)            candidates from rules and terms
+   *   addKnown(ctx, known, spans)  remember detected values for propagation
+   *   propagationMatcher(known)    finds other occurrences of known values
+   *   numberer(template)           consistent placeholders, in order of first appearance
+   */
+  function prepare(options) {
     const opts = options || {};
-    const template = opts.template || DEFAULT_TEMPLATE;
-    const isAllowed = buildAllowlist(opts.allowlist || DEFAULT_ALLOWLIST);
-    const isPlaceholder = placeholderMatcher(template);
-    const counts = {};
-    const errors = [];
-    const candidates = [];
+    const ctx = {
+      template: opts.template || DEFAULT_TEMPLATE,
+      isAllowed: buildAllowlist(opts.allowlist || DEFAULT_ALLOWLIST),
+      terms: opts.terms || [],
+      propagate: opts.propagate !== false,
+      shortHosts: opts.shortHosts !== false,
+      compiled: [],
+      errors: [],
+    };
+    const isPlaceholder = placeholderMatcher(ctx.template);
+    ctx.keep = c => !ctx.isAllowed(c.value) && !isPlaceholder.test(c.value);
 
     const rules = (opts.rules || R.rules.filter(r => r.enabled)).slice();
     for (const cr of opts.customRules || []) {
@@ -148,93 +168,180 @@
         pattern: cr.pattern, flags: (cr.flags || '').replace(/[gdy]/g, ''), ci: /i/.test(cr.flags || ''),
       });
     }
-
     for (const rule of rules) {
-      let re;
       try {
-        re = compile(rule.pattern, uniqFlags('gd' + (rule.flags || '')));
+        ctx.compiled.push({ rule, re: compile(rule.pattern, uniqFlags('gd' + (rule.flags || ''))) });
       } catch (e) {
-        errors.push({ ruleId: rule.id, message: e.message });
-        continue;
+        ctx.errors.push({ ruleId: rule.id, message: e.message });
       }
+    }
+    return ctx;
+  }
+
+  function detect(ctx, text) {
+    const candidates = [];
+    for (const { rule, re } of ctx.compiled) {
+      re.lastIndex = 0;
       collect(text, rule, re, candidates);
     }
-    const lower = text.toLowerCase();
-    if (opts.terms && opts.terms.length) collectTerms(text, lower, opts.terms, candidates);
+    if (ctx.terms.length) collectTerms(text, lowerSameLength(text), ctx.terms, candidates);
+    return candidates.filter(ctx.keep);
+  }
 
-    const keep = c => !isAllowed(c.value) && !isPlaceholder.test(c.value);
-    const occupied = new Uint8Array(text.length);
-    const accepted = [];
-    resolve(candidates.filter(keep), occupied, accepted);
+  // known: normalized value -> {type, ci, priority}. When two rules found the same value, the
+  // higher priority (then the earlier one) decides its type, whatever order spans arrive in.
+  // `own` (optional) copies a string that is about to be kept: see stream.js.
+  function addKnown(ctx, known, spans, own) {
+    const add = (type, value, ci, priority) => {
+      if (value.length < 3) return;
+      const key = normalize(type, value, ci);
+      const k = known.get(key);
+      if (!k) known.set(own ? own(key) : key, { type, ci: ci || CASE_INSENSITIVE_TYPES.has(type), priority });
+      else if (priority > k.priority) Object.assign(k, { type, ci: ci || CASE_INSENSITIVE_TYPES.has(type), priority });
+    };
+    for (const c of spans) {
+      if (c.value.includes('\n')) continue;
+      add(c.type, c.value, c.ci, c.priority);
+      if (ctx.shortHosts && c.type === 'HOST' && c.value.includes('.')) {
+        const label = c.value.split('.')[0];
+        if (label.length >= 4 && !/^\d+$/.test(label) && !COMMON_LABELS.has(label.toLowerCase()) && !ctx.isAllowed(label)) {
+          add('HOST', label, true, c.priority);
+        }
+      }
+    }
+  }
 
-    // Propagation: redact every other verbatim occurrence of detected values.
-    if (opts.propagate !== false && accepted.length) {
-      const known = new Map(); // normalized value -> {type, ci}
-      const add = (type, value, ci) => {
-        if (value.length < 3) return;
-        const key = normalize(type, value, ci);
-        if (!known.has(key)) known.set(key, { type, ci: ci || CASE_INSENSITIVE_TYPES.has(type) });
-      };
-      for (const c of accepted) {
-        if (c.value.includes('\n')) continue;
-        add(c.type, c.value, c.ci);
-        if (opts.shortHosts !== false && c.type === 'HOST' && c.value.includes('.')) {
-          const label = c.value.split('.')[0];
-          if (label.length >= 4 && !/^\d+$/.test(label) && !COMMON_LABELS.has(label.toLowerCase()) && !isAllowed(label)) {
-            add('HOST', label, true);
+  function isAlnum(code) {
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  /*
+   * Finds occurrences of known values that are not glued to other letters or digits, scanning left
+   * to right and taking the longest value at each position (what one big alternation regex would
+   * do, but without building a regex from possibly millions of values). Values are indexed by their
+   * first three characters (values are at least three long). Case-insensitive values are matched
+   * in a separate scan, as before.
+   */
+  function propagationMatcher(known) {
+    const groups = [];
+    for (const ci of [true, false]) {
+      const prefixes = new Map(); // first 3 chars -> distinct lengths, longest first
+      const firsts = new Set();   // possible first char codes
+      for (const [key, info] of known) {
+        if (info.ci !== ci) continue;
+        const p = key.slice(0, 3);
+        let lens = prefixes.get(p);
+        if (!lens) prefixes.set(p, lens = []);
+        if (!lens.includes(key.length)) lens.push(key.length);
+        firsts.add(key.charCodeAt(0));
+        if (ci) firsts.add(key[0].toUpperCase().charCodeAt(0));
+      }
+      for (const lens of prefixes.values()) lens.sort((a, b) => b - a);
+      if (prefixes.size) groups.push({ ci, prefixes, firsts });
+    }
+    return {
+      find(text, out) {
+        const n = text.length;
+        for (const { ci, prefixes, firsts } of groups) {
+          for (let p = 0; p < n; p++) {
+            if (!firsts.has(text.charCodeAt(p)) || (p > 0 && isAlnum(text.charCodeAt(p - 1)))) continue;
+            const pre = ci ? text.substr(p, 3).toLowerCase() : text.substr(p, 3);
+            const lens = prefixes.get(pre);
+            if (!lens) continue;
+            for (const len of lens) {
+              const e = p + len;
+              if (e > n || (e < n && isAlnum(text.charCodeAt(e)))) continue;
+              const value = text.slice(p, e);
+              const info = known.get(ci ? value.toLowerCase() : value);
+              if (!info || info.ci !== ci) continue;
+              out.push({ start: p, end: e, value, type: info.type, priority: 10, ruleId: 'propagated', ci: info.ci });
+              p = e - 1;
+              break;
+            }
           }
         }
-      }
-      const extra = [];
-      for (const ci of [true, false]) {
-        const values = Array.from(known.entries()).filter(([, v]) => v.ci === ci).map(([k]) => k);
-        if (!values.length) continue;
-        values.sort((a, b) => b.length - a.length);
-        const re = new RegExp('(?<![A-Za-z0-9])(?:' + values.map(escapeRegExp).join('|') + ')(?![A-Za-z0-9])', ci ? 'gi' : 'g');
-        let m;
-        while ((m = re.exec(text)) !== null) {
-          const info = known.get(ci ? m[0].toLowerCase() : m[0]);
-          if (!info) continue;
-          extra.push({ start: m.index, end: m.index + m[0].length, value: m[0], type: info.type, priority: 10, ruleId: 'propagated', ci: info.ci });
+      },
+    };
+  }
+
+  // Placeholder numbering. Entries are kept as parallel arrays (no object per value), so a
+  // streamed file with millions of unique values stays small; toObjects() builds the usual mapping.
+  function numberer(template, own) {
+    const byKey = new Map();
+    const perType = new Map();
+    const types = [];
+    const typeOf = new Map();
+    const values = [];
+    const placeholders = [];
+    let typeIdx = new Uint16Array(1024);
+    let counts = new Uint32Array(1024);
+    const grow = a => { const b = new a.constructor(a.length * 2); b.set(a); return b; };
+    return {
+      get size() { return values.length; },
+      // Index of the entry for span c (created on first sight); counts the occurrence.
+      entry(c) {
+        const key = c.type + '\u0000' + normalize(c.type, c.value, c.ci);
+        let i = byKey.get(key);
+        if (i === undefined) {
+          i = values.length;
+          if (i === typeIdx.length) { typeIdx = grow(typeIdx); counts = grow(counts); }
+          let t = typeOf.get(c.type);
+          if (t === undefined) { t = types.length; types.push(c.type); typeOf.set(c.type, t); }
+          const n = (perType.get(c.type) || 0) + 1;
+          perType.set(c.type, n);
+          typeIdx[i] = t;
+          values.push(own ? own(c.value) : c.value);
+          placeholders.push(template.split('{TYPE}').join(c.type).split('{N}').join(String(n)));
+          byKey.set(own ? own(key) : key, i);
         }
-      }
-      resolve(extra.filter(keep), occupied, accepted);
+        counts[i]++;
+        return i;
+      },
+      placeholder: i => placeholders[i],
+      get(i) { return { type: types[typeIdx[i]], value: values[i], placeholder: placeholders[i], count: counts[i] }; },
+      toObjects() {
+        const out = new Array(values.length);
+        for (let i = 0; i < values.length; i++) out[i] = this.get(i);
+        return out;
+      },
+    };
+  }
+
+  function redact(text, options) {
+    const ctx = prepare(options);
+    const counts = {};
+    const occupied = new Uint8Array(text.length);
+    const accepted = [];
+    resolve(detect(ctx, text), occupied, accepted);
+
+    // Propagation: redact every other verbatim occurrence of detected values.
+    if (ctx.propagate && accepted.length) {
+      const known = new Map();
+      addKnown(ctx, known, accepted);
+      const extra = [];
+      if (known.size) propagationMatcher(known).find(text, extra);
+      resolve(extra.filter(ctx.keep), occupied, accepted);
     }
 
     accepted.sort((a, b) => a.start - b.start);
 
     // Number placeholders in order of first appearance.
-    const byKey = new Map();
-    const perType = {};
-    const mapping = [];
+    const num = numberer(ctx.template);
     let out = '';
     let pos = 0;
     const spans = [];
     for (const c of accepted) {
-      const key = c.type + '\u0000' + normalize(c.type, c.value, c.ci);
-      let entry = byKey.get(key);
-      if (!entry) {
-        perType[c.type] = (perType[c.type] || 0) + 1;
-        entry = {
-          type: c.type,
-          value: c.value,
-          placeholder: template.split('{TYPE}').join(c.type).split('{N}').join(String(perType[c.type])),
-          count: 0,
-        };
-        byKey.set(key, entry);
-        mapping.push(entry);
-      }
-      entry.count++;
+      const placeholder = num.placeholder(num.entry(c));
       counts[c.ruleId] = (counts[c.ruleId] || 0) + 1;
       out += text.slice(pos, c.start);
       const redStart = out.length;
-      out += entry.placeholder;
-      spans.push({ origStart: c.start, origEnd: c.end, redStart, redEnd: out.length, type: c.type, value: c.value, placeholder: entry.placeholder, ruleId: c.ruleId });
+      out += placeholder;
+      spans.push({ origStart: c.start, origEnd: c.end, redStart, redEnd: out.length, type: c.type, value: c.value, placeholder, ruleId: c.ruleId });
       pos = c.end;
     }
     out += text.slice(pos);
 
-    return { text: out, spans, mapping, counts, errors };
+    return { text: out, spans, mapping: num.toObjects(), counts, errors: ctx.errors };
   }
 
   // ---------------------------------------------------------------- restore
@@ -374,6 +481,7 @@
   R.DEFAULT_TEMPLATE = DEFAULT_TEMPLATE;
   R.DEFAULT_ALLOWLIST = DEFAULT_ALLOWLIST;
   R.redact = redact;
+  R.engine = { prepare, detect, resolve, addKnown, propagationMatcher, numberer };
   R.restore = restore;
   R.parseMapping = parseMapping;
   R.redactedFilename = redactedFilename;
