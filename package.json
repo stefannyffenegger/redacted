@@ -1,0 +1,23 @@
+{
+  "name": "redacted",
+  "version": "0.1.0",
+  "description": "Redact logs and config files locally: in the browser, or from the command line. No dependencies, no network.",
+  "license": "UNLICENSED",
+  "private": true,
+  "bin": {
+    "redacted": "bin/redacted.js"
+  },
+  "files": [
+    "bin/",
+    "js/rules.js",
+    "js/redactor.js",
+    "js/render.js",
+    "js/stream.js"
+  ],
+  "engines": {
+    "node": ">=18.3"
+  },
+  "scripts": {
+    "test": "node --test tests/cli.test.js"
+  }
+}
