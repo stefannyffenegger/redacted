@@ -33,6 +33,54 @@
     return h % 8;
   }
 
+  /*
+   * The mapping is either an array of {type, value, placeholder, count} (redact()) or packed:
+   * {packed: true, types, typeIdx, counts, values, valueEnd, placeholders, placeholderEnd} where
+   * values/placeholders are all entries joined into one string and *End the offset after each.
+   * Packed is what the worker sends: copying a million objects (or strings) between threads
+   * blocks the page for about a second, two strings and a few typed arrays take milliseconds.
+   */
+  function packMapping(mapping) {
+    if (mapping.packed) return mapping;
+    const n = mapping.length;
+    const types = [];
+    const typeOf = new Map();
+    const typeIdx = new Uint16Array(n);
+    const counts = new Uint32Array(n);
+    const valueEnd = new Uint32Array(n);
+    const placeholderEnd = new Uint32Array(n);
+    const values = [];
+    const placeholders = [];
+    let v = 0;
+    let ph = 0;
+    for (let i = 0; i < n; i++) {
+      const m = mapping[i];
+      let t = typeOf.get(m.type);
+      if (t === undefined) { t = types.length; types.push(m.type); typeOf.set(m.type, t); }
+      typeIdx[i] = t;
+      counts[i] = m.count;
+      values.push(m.value);
+      placeholders.push(m.placeholder);
+      valueEnd[i] = v += m.value.length;
+      placeholderEnd[i] = ph += m.placeholder.length;
+    }
+    return { packed: true, types, typeIdx, counts, values: values.join(''), valueEnd, placeholders: placeholders.join(''), placeholderEnd };
+  }
+  const M = {
+    size: m => (m.packed ? m.valueEnd.length : m.length),
+    type: (m, i) => (m.packed ? m.types[m.typeIdx[i]] : m[i].type),
+    value: (m, i) => (m.packed ? m.values.slice(i ? m.valueEnd[i - 1] : 0, m.valueEnd[i]) : m[i].value),
+    placeholder: (m, i) => (m.packed ? m.placeholders.slice(i ? m.placeholderEnd[i - 1] : 0, m.placeholderEnd[i]) : m[i].placeholder),
+    count: (m, i) => (m.packed ? m.counts[i] : m[i].count),
+    get: (m, i) => (m.packed ? { type: M.type(m, i), value: M.value(m, i), placeholder: M.placeholder(m, i), count: m.counts[i] } : m[i]),
+    objects(m) {
+      if (!m.packed) return m;
+      const out = new Array(M.size(m));
+      for (let i = 0; i < out.length; i++) out[i] = M.get(m, i);
+      return out;
+    },
+  };
+
   // Text in the "more" marker of a truncated line; app.js counts it when estimating row heights.
   const MORE_CHARS = 32;
 
@@ -44,7 +92,8 @@
     if (!Array.isArray(result.spans)) return result;
     const list = result.spans;
     const n = list.length;
-    const entryOf = new Map(result.mapping.map((m, i) => [m.placeholder, i]));
+    const entryOf = new Map();
+    for (let i = 0; i < M.size(result.mapping); i++) entryOf.set(M.placeholder(result.mapping, i), i);
     const ruleIds = [];
     const ruleOf = new Map();
     const s = {
@@ -70,10 +119,10 @@
     const s = result.spans;
     if (Array.isArray(s)) return s[i] || null;
     if (!(i >= 0 && i < s.length)) return null;
-    const m = result.mapping[s.entry[i]];
+    const e = s.entry[i];
     return {
       origStart: s.origStart[i], origEnd: s.origEnd[i], redStart: s.redStart[i], redEnd: s.redEnd[i],
-      type: m.type, value: original.slice(s.origStart[i], s.origEnd[i]), placeholder: m.placeholder, ruleId: s.ruleIds[s.rule[i]],
+      type: M.type(result.mapping, e), value: original.slice(s.origStart[i], s.origEnd[i]), placeholder: M.placeholder(result.mapping, e), ruleId: s.ruleIds[s.rule[i]],
     };
   }
 
@@ -117,7 +166,7 @@
   function partsLength(parts, red, mapping, s) {
     let n = 0;
     for (let i = 0; i < parts.length; i += 3) {
-      n += red && parts[i + 2] >= 0 ? mapping[s.entry[parts[i + 2]]].placeholder.length : parts[i + 1] - parts[i];
+      n += red && parts[i + 2] >= 0 ? M.placeholder(mapping, s.entry[parts[i + 2]]).length : parts[i + 1] - parts[i];
     }
     return n;
   }
@@ -188,7 +237,7 @@
     let cut = 0;
     for (let i = 0; i < parts.length; i += 3) {
       const k = parts[i + 2];
-      let text = red && k >= 0 ? mapping[s.entry[k]].placeholder : null;
+      let text = red && k >= 0 ? M.placeholder(mapping, s.entry[k]) : null;
       const len = text !== null ? text.length : parts[i + 1] - parts[i];
       if (cap && used + len > cap) {
         const room = Math.max(0, cap - used);
@@ -199,7 +248,7 @@
         text = original.slice(parts[i], parts[i + 1]);
       }
       used += text.length;
-      html += k >= 0 ? mark(red ? 'r' : 'o', k, mapping[s.entry[k]].type, escapeHtml(text)) : escapeHtml(text);
+      html += k >= 0 ? mark(red ? 'r' : 'o', k, M.type(mapping, s.entry[k]), escapeHtml(text)) : escapeHtml(text);
     }
     if (cut) html += `<span class="more">… ${cut.toLocaleString('en')} more characters</span>`;
     return html;
@@ -228,5 +277,5 @@
     return rows(original, r, index, 0, index.count);
   }
 
-  R.render = { escapeHtml, sideBySide, slotFor, compact, span, lineIndex, rows, MORE_CHARS };
+  R.render = { escapeHtml, sideBySide, slotFor, compact, span, lineIndex, rows, packMapping, mapping: M, MORE_CHARS };
 })(window.Redacted = window.Redacted || {});

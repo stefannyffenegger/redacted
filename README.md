@@ -84,6 +84,7 @@ google-chrome --headless --dump-dom "file://$PWD/tests/tests.html" | grep -o 'id
 | `js/rules.js` | detector definitions |
 | `js/redactor.js` | engine: match → resolve overlaps → allowlist → propagate → number placeholders; `restore()` and mapping parsing (no DOM) |
 | `js/render.js` | side-by-side HTML renderer: compact spans, line index, rows for any window of lines (no DOM) |
+| `js/stream.js` | streaming engine: redacts text fed in chunks of any size, in overlapping windows, in two passes; same output as `redact()` (no DOM) |
 | `js/worker.js` | runs redaction and restore off the main thread |
 | `js/app.js` | UI wiring, windowed grid |
 | `Dockerfile`, `docker/nginx.conf` | optional static container |
@@ -92,8 +93,9 @@ google-chrome --headless --dump-dom "file://$PWD/tests/tests.html" | grep -o 'id
 
 - Detection is pattern-based. Plain words (bare short hostnames, usernames like `alice`) are only caught via propagation or terms. Always review before sharing.
 - Version strings such as `1.2.3.4` look like IPv4 addresses and will be redacted.
-- The whole file is held in memory as one string, so browsers top out at a few hundred MB (Chrome's string limit is about 512 MB). Multi-GB files would need chunked, streaming processing.
-- At about 150 MB the engine takes around 25 s, and a file with over a million unique values pauses the page for about a second while its mapping is handed over from the worker.
+- The page holds the whole file in memory as one string, so it tops out at a few hundred MB (Chrome's string limit is about 512 MB). `js/stream.js` has no such limit, but the page doesn't use it yet.
+- The engine runs at about 4–6 MB/s on one core (150 MB takes about 30 s).
+- Streaming keeps every unique value in memory (roughly 100–200 bytes each), so memory grows with the number of distinct values, not with file size.
 - Ideas:
   - keep placeholder numbering consistent across several files in one session
   - batch redaction of multiple files into a zip
