@@ -426,32 +426,40 @@
    * `entries` is [{placeholder, value, type?}], e.g. from parseMapping() or redact().mapping.
    */
   function restore(text, entries) {
-    const src = String(text || '');
+    return restorer(entries)(text);
+  }
+
+  // restore() with the regexes built once, for restoring many pieces with one mapping.
+  function restorer(entries) {
     const byPh = new Map();
     for (const e of entries || []) if (e.placeholder && !byPh.has(e.placeholder)) byPh.set(e.placeholder, e);
-    const used = new Map();
-    let count = 0;
-    let out = src;
-    if (byPh.size && src) {
-      // Longest first so <IP_12> wins over <IP_1>; word-char edges must not touch other word chars.
-      const alts = Array.from(byPh.keys()).sort((a, b) => b.length - a.length).map(p =>
-        (/^\w/.test(p) ? '(?<!\\w)' : '') + escapeRegExp(p) + (/\w$/.test(p) ? '(?!\\w)' : ''));
-      const re = new RegExp(alts.join('|'), 'g');
-      out = src.replace(re, ph => {
-        const e = byPh.get(ph);
-        count++;
-        const u = used.get(ph) || used.set(ph, { placeholder: ph, value: e.value, count: 0 }).get(ph);
-        u.count++;
-        return e.value;
-      });
-    }
-    const unresolved = new Set();
-    for (const t of inferTemplates(Array.from(byPh.values()))) {
+    // Longest first so <IP_12> wins over <IP_1>; word-char edges must not touch other word chars.
+    const alts = Array.from(byPh.keys()).sort((a, b) => b.length - a.length).map(p =>
+      (/^\w/.test(p) ? '(?<!\\w)' : '') + escapeRegExp(p) + (/\w$/.test(p) ? '(?!\\w)' : ''));
+    const re = byPh.size ? new RegExp(alts.join('|'), 'g') : null;
+    const unknown = inferTemplates(Array.from(byPh.values())).map(t => {
       const reSrc = escapeRegExp(t).replace(escapeRegExp('{TYPE}'), '[A-Z][A-Z0-9_]*').replace(escapeRegExp('{N}'), '\\d+');
-      const re = new RegExp((/^\w/.test(t) ? '(?<!\\w)' : '') + reSrc + (/\w$/.test(t) ? '(?!\\w)' : ''), 'g');
-      for (const m of src.matchAll(re)) if (!byPh.has(m[0])) unresolved.add(m[0]);
-    }
-    return { text: out, count, used: Array.from(used.values()), unresolved: Array.from(unresolved) };
+      return new RegExp((/^\w/.test(t) ? '(?<!\\w)' : '') + reSrc + (/\w$/.test(t) ? '(?!\\w)' : ''), 'g');
+    });
+    return text => {
+      const src = String(text || '');
+      const used = new Map();
+      let count = 0;
+      let out = src;
+      if (re && src) {
+        re.lastIndex = 0;
+        out = src.replace(re, ph => {
+          const e = byPh.get(ph);
+          count++;
+          const u = used.get(ph) || used.set(ph, { placeholder: ph, value: e.value, count: 0 }).get(ph);
+          u.count++;
+          return e.value;
+        });
+      }
+      const unresolved = new Set();
+      for (const u of unknown) for (const m of src.matchAll(u)) if (!byPh.has(m[0])) unresolved.add(m[0]);
+      return { text: out, count, used: Array.from(used.values()), unresolved: Array.from(unresolved) };
+    };
   }
 
   // ---------------------------------------------------------------- filenames
@@ -483,6 +491,7 @@
   R.redact = redact;
   R.engine = { prepare, detect, resolve, addKnown, propagationMatcher, numberer };
   R.restore = restore;
+  R.restorer = restorer;
   R.parseMapping = parseMapping;
   R.redactedFilename = redactedFilename;
   R.restoredFilename = restoredFilename;
