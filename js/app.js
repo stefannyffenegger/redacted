@@ -4,6 +4,7 @@
 
   const $ = id => document.getElementById(id);
   const esc = R.render.escapeHtml;
+  const M = R.render.mapping;
   const STORAGE_KEY = 'redacted.settings.v1';
   const THEME_KEY = 'redacted.theme';
 
@@ -236,7 +237,7 @@
     renderCustom();
     const lines = state.text ? result.index.count : 0;
     const n = result.spans.length;
-    $('stats').textContent = state.text ? `${lines.toLocaleString()} lines · ${n.toLocaleString()} redactions · ${result.mapping.length.toLocaleString()} unique values` : '';
+    $('stats').textContent = state.text ? `${lines.toLocaleString()} lines · ${n.toLocaleString()} redactions · ${M.size(result.mapping).toLocaleString()} unique values` : '';
     $('status').textContent = state.text ? `processed in ${ms.toLocaleString()} ms` : '';
     if (!restore.loaded) runRestore();
   }
@@ -264,6 +265,7 @@
     return restore.big !== null ? restore.big : $('restoreInput').value;
   }
 
+  // A mapping in either form (see render.js); R.restore() needs objects: M.objects().
   function restoreEntries() {
     const r = current();
     return restore.loaded ? restore.loaded.entries : (r ? r.mapping : []);
@@ -271,7 +273,8 @@
 
   function runRestore() {
     const entries = restoreEntries();
-    const n = `${entries.length.toLocaleString()} ${entries.length === 1 ? 'entry' : 'entries'}`;
+    const size = M.size(entries);
+    const n = `${size.toLocaleString()} ${size === 1 ? 'entry' : 'entries'}`;
     $('restoreSource').textContent = restore.loaded ? `${restore.loaded.name} (${n})` : `current document (${n})`;
     $('btnMapCurrent').hidden = !restore.loaded;
     const input = restoreInput();
@@ -280,16 +283,16 @@
     jobs.restore.cancel();
     if (!input) {
       showRestored({ text: '', count: 0, used: [], unresolved: [] });
-      status.textContent = entries.length ? '' : 'No mapping yet: load an exported mapping file, or redact a document first.';
+      status.textContent = size ? '' : 'No mapping yet: load an exported mapping file, or redact a document first.';
       status.classList.remove('warn');
       return;
     }
-    if (input.length <= SYNC_MAX || !workersOk) return showRestored(R.restore(input, entries));
+    if (input.length <= SYNC_MAX || !workersOk) return showRestored(R.restore(input, M.objects(entries)));
     status.textContent = `restoring ${mb(input.length)}…`;
     status.classList.remove('warn');
     jobs.restore.run({ op: 'restore', text: input, entries }).then(r => { if (seq === restore.seq) showRestored(r); }, err => {
       if (seq !== restore.seq || err.cancelled) return;
-      if (err.fallback) return showRestored(R.restore(input, entries));
+      if (err.fallback) return showRestored(R.restore(input, M.objects(entries)));
       status.textContent = 'restore failed: ' + err.message;
     });
   }
@@ -542,13 +545,18 @@
 
   function renderMapping() {
     const mapping = state.result ? state.result.mapping : [];
-    $('mapCount').textContent = mapping.length ? `(${mapping.length.toLocaleString()})` : '';
+    const size = M.size(mapping);
+    $('mapCount').textContent = size ? `(${size.toLocaleString()})` : '';
     const f = $('mapFilter').value.trim().toLowerCase();
-    const rows = (f ? mapping.filter(m => m.value.toLowerCase().includes(f) || m.placeholder.toLowerCase().includes(f)) : mapping);
-    const shown = rows.slice(0, 1000);
+    const shown = [];
+    let matches = 0;
+    for (let i = 0; i < size; i++) {
+      if (f && !M.value(mapping, i).toLowerCase().includes(f) && !M.placeholder(mapping, i).toLowerCase().includes(f)) continue;
+      if (matches++ < 1000) shown.push(M.get(mapping, i));
+    }
     $('mapTable').tBodies[0].innerHTML = shown.map(m =>
       `<tr><td><span class="hl p${R.render.slotFor(m.type)}">${esc(m.placeholder)}</span></td><td>${esc(m.value.length > 200 ? m.value.slice(0, 200) + '…' : m.value)}</td><td>${m.count}</td></tr>`
-    ).join('') + (rows.length > shown.length ? `<tr><td colspan="3" class="muted">… ${rows.length - shown.length} more (use export)</td></tr>` : '');
+    ).join('') + (matches > shown.length ? `<tr><td colspan="3" class="muted">… ${(matches - shown.length).toLocaleString()} more (use export)</td></tr>` : '');
   }
 
   function renderSettingsForm() {
@@ -957,20 +965,20 @@
   $('mapFilter').addEventListener('input', renderMapping);
 
   function confirmMappingExport() {
-    if (!current() || !current().mapping.length) { toast('No mapping yet'); return false; }
+    if (!current() || !M.size(current().mapping)) { toast('No mapping yet'); return false; }
     return confirm('The mapping contains the ORIGINAL sensitive values. Do not share it together with the redacted file.\n\nExport anyway?');
   }
   const baseName = () => R.redactedFilename(state.fileName).replace(/\.[^.]*$/, '');
   $('btnMapJson').addEventListener('click', () => {
     if (!confirmMappingExport()) return;
     const out = {};
-    for (const m of current().mapping) out[m.placeholder] = { type: m.type, original: m.value, count: m.count };
+    for (const m of M.objects(current().mapping)) out[m.placeholder] = { type: m.type, original: m.value, count: m.count };
     download(baseName() + '.mapping.json', JSON.stringify(out, null, 2), 'application/json');
   });
   $('btnMapCsv').addEventListener('click', () => {
     if (!confirmMappingExport()) return;
     const q = v => '"' + String(v).replace(/"/g, '""') + '"';
-    const lines = ['placeholder,type,original,count'].concat(current().mapping.map(m => [q(m.placeholder), q(m.type), q(m.value), m.count].join(',')));
+    const lines = ['placeholder,type,original,count'].concat(M.objects(current().mapping).map(m => [q(m.placeholder), q(m.type), q(m.value), m.count].join(',')));
     download(baseName() + '.mapping.csv', lines.join('\r\n'), 'text/csv;charset=utf-8');
   });
 

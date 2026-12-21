@@ -30,6 +30,25 @@ docker run --rm -p 8080:8080 redacted   # then open http://localhost:8080
 
 With podman, use `podman build --format docker -t redacted .` to keep the `HEALTHCHECK`.
 
+### Command line
+
+`bin/redacted.js` uses the same detectors and engine as the page, but streams the input, so files of any size work. It needs Node 18.3 or newer and has no dependencies. Like the page, it never touches the network.
+
+```sh
+node bin/redacted.js app.log > app.redacted.log        # or: npm install -g .  then  redacted app.log
+redacted -O app.log                                     # writes app.redacted.log next to it
+kubectl logs deploy/api | redacted -t acme:ORG > api.redacted.log
+redacted -p redacted-profile.json -m app.mapping.json app.log -o app.redacted.log
+redacted restore -m app.mapping.json reply.txt          # put the original values back
+redacted --list-rules                                   # detector ids for -e / -d
+```
+
+- `-p` takes the profile exported from the page (**Profile > Export**). `--term`, `--allow`, `-e` and `-d` add to it, and flags win.
+- `-m` writes the mapping in the page's JSON or CSV format (chosen by extension) with permissions `0600`. It contains the original values, so keep it private.
+- With propagation on (the default), the input is read twice. When the input comes from stdin, it's first copied to a private temporary file, which is deleted afterwards. `--no-propagate` needs only one pass and no copy.
+- A summary goes to stderr, plus progress when stderr is a terminal. `-q` turns both off. Exit status is 0 on success, 1 on errors and 2 on bad usage.
+- Speed is about 4–5 MB/s on one core. A 1.2 GB log takes about 4.5 minutes with about 500 MB of memory, and restoring it takes about 30 seconds.
+
 ## Features
 
 - **Auto-detection**, each detector can be toggled:
@@ -75,6 +94,8 @@ Open `tests/tests.html` in a browser, or run it headless:
 google-chrome --headless --dump-dom "file://$PWD/tests/tests.html" | grep -o 'id="summary"[^<]*'
 ```
 
+CLI tests: `npm test` (or `node --test tests/cli.test.js`).
+
 `samples/` contains example files to try (nginx log, sshd_config, Kubernetes manifest, app log).
 
 ## Layout
@@ -84,17 +105,20 @@ google-chrome --headless --dump-dom "file://$PWD/tests/tests.html" | grep -o 'id
 | `js/rules.js` | detector definitions |
 | `js/redactor.js` | engine: match → resolve overlaps → allowlist → propagate → number placeholders; `restore()` and mapping parsing (no DOM) |
 | `js/render.js` | side-by-side HTML renderer: compact spans, line index, rows for any window of lines (no DOM) |
+| `js/stream.js` | streaming engine: redacts text fed in chunks of any size, in overlapping windows, in two passes; same output as `redact()` (no DOM) |
 | `js/worker.js` | runs redaction and restore off the main thread |
 | `js/app.js` | UI wiring, windowed grid |
+| `bin/redacted.js` | command-line tool (Node), streams through `js/stream.js` |
 | `Dockerfile`, `docker/nginx.conf` | optional static container |
 
 ## Limitations and ideas
 
 - Detection is pattern-based. Plain words (bare short hostnames, usernames like `alice`) are only caught via propagation or terms. Always review before sharing.
 - Version strings such as `1.2.3.4` look like IPv4 addresses and will be redacted.
-- The whole file is held in memory as one string, so browsers top out at a few hundred MB (Chrome's string limit is about 512 MB). Multi-GB files would need chunked, streaming processing.
-- At about 150 MB the engine takes around 25 s, and a file with over a million unique values pauses the page for about a second while its mapping is handed over from the worker.
+- The page holds the whole file in memory as one string, so it tops out at a few hundred MB (Chrome's string limit is about 512 MB). `js/stream.js` has no such limit, but the page doesn't use it yet.
+- The engine runs at about 4–6 MB/s on one core (150 MB takes about 30 s). For multi-GB files, the CLI is the better fit.
+- Streaming keeps every unique value in memory (roughly 100–200 bytes each), so memory grows with the number of distinct values, not with file size.
 - Ideas:
   - keep placeholder numbering consistent across several files in one session
   - batch redaction of multiple files into a zip
-  - a Python CLI that shares the rule definitions
+  - parallel processing in the CLI (worker threads) for multi-GB files
