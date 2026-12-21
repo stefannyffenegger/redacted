@@ -117,6 +117,33 @@ test('larger input through stdin (copied to a temporary file) equals redact()', 
   for (const d of left) assert.ok(!fs.existsSync(path.join(os.tmpdir(), d, 'stdin')), 'temporary copy left behind: ' + d);
 });
 
+test('threads give the same output as one thread', () => {
+  // Small windows so even these inputs are split into many windows across the workers.
+  const env = Object.assign({}, process.env, { REDACTED_WINDOW: '2000', REDACTED_OVERLAP: '1024' });
+  const runEnv = (args, input) => spawnSync(process.execPath, [BIN, ...args], { input, encoding: 'utf8', env, maxBuffer: 1 << 28 });
+  let text = fs.readdirSync(SAMPLES).map(sample).join('\n');
+  for (let i = 0; i < 3000; i++) text += `${i} 10.${i & 255}.0.1 node${i % 40}.corp.local node${i % 40} k=${i % 7 ? 'x' : 'password=pw' + (i % 13)}\n`;
+  const input = file('threads.log', text);
+  for (const extra of [[], ['--no-propagate'], ['-t', 'acme:ORG', '--template', '[{TYPE}-{N}]']]) {
+    const one = runEnv(['-q', '-j', '1', input, ...extra]);
+    assert.strictEqual(one.status, 0, one.stderr);
+    for (const j of ['2', '5']) {
+      const many = runEnv(['-j', j, input, ...extra]);
+      assert.strictEqual(many.status, 0, many.stderr);
+      assert.match(many.stderr, new RegExp(`\\(${j} threads`), 'threads used');
+      assert.strictEqual(many.stdout, one.stdout, `-j ${j} ${extra.join(' ')}`);
+    }
+    // the mapping too, and through stdin
+    const m1 = path.join(tmp, 't1.json');
+    const m5 = path.join(tmp, 't5.json');
+    runEnv(['-q', '-j', '1', '-m', m1], text);
+    const viaStdin = runEnv(['-q', '-j', '5', '-m', m5, ...extra], text);
+    assert.strictEqual(viaStdin.stdout, runEnv(['-q', '-j', '1', ...extra], text).stdout);
+    if (!extra.length) assert.strictEqual(fs.readFileSync(m5, 'utf8'), fs.readFileSync(m1, 'utf8'));
+  }
+  assert.strictEqual(run(['-j', '0'], '').status, 2);
+});
+
 test('usage errors exit with 2, other errors with 1', () => {
   const input = file('u.log', 'x\n');
   assert.strictEqual(run(['--bogus']).status, 2);

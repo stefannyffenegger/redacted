@@ -58,7 +58,8 @@ redacted --list-rules                                   # detector ids for -e / 
 - `-m` writes the mapping in the page's JSON or CSV format (chosen by extension) with permissions `0600`. It contains the original values, so keep it private.
 - With propagation on (the default), the input is read twice. When the input comes from stdin, it's first copied to a private temporary file, which is deleted afterwards. `--no-propagate` needs only one pass and no copy.
 - A summary goes to stderr, plus progress when stderr is a terminal. `-q` turns both off. Exit status is 0 on success, 1 on errors and 2 on bad usage.
-- Speed is about 4–5 MB/s on one core. A 1.2 GB log takes about 4.5 minutes with about 500 MB of memory, and restoring it takes about 30 seconds.
+- Large files are split across worker threads (`-j N`, default: CPU cores − 1, at most 4). The output is identical for any number of threads. On a 4-core laptop, a 1.2 GB log takes about 2 minutes with 4 threads (1.8 GB of memory), against about 4.5 minutes on one thread (500 MB). Machines with more physical cores should scale further. Restoring takes about 30 seconds.
+- Each thread holds its own copy of the remembered values (roughly 300 MB per quarter million distinct values), so use a lower `-j` if memory is tight.
 
 ## Features
 
@@ -116,7 +117,7 @@ CLI tests: `npm test` (or `node --test tests/cli.test.js`).
 | `js/rules.js` | detector definitions |
 | `js/redactor.js` | engine: match → resolve overlaps → allowlist → propagate → number placeholders; `restore()` and mapping parsing (no DOM) |
 | `js/render.js` | side-by-side HTML renderer: compact spans, line index, rows for any window of lines (no DOM) |
-| `js/stream.js` | streaming engine: redacts text fed in chunks of any size, in overlapping windows, in two passes; same output as `redact()` (no DOM) |
+| `js/stream.js` | streaming engine: redacts text fed in chunks of any size, in overlapping windows, in two passes; same output as `redact()`. Windows can be computed by workers in any order (`coordinator`, `windowWorker`) (no DOM) |
 | `js/worker.js` | runs redaction and restore off the main thread |
 | `js/app.js` | UI wiring, windowed grid |
 | `bin/redacted.js` | command-line tool (Node), streams through `js/stream.js` |
@@ -132,4 +133,4 @@ CLI tests: `npm test` (or `node --test tests/cli.test.js`).
 - Ideas:
   - keep placeholder numbering consistent across several files in one session
   - batch redaction of multiple files into a zip
-  - parallel processing in the CLI (worker threads) for multi-GB files
+  - the same worker split in the page (step 3: multi-GB in the browser)
