@@ -167,6 +167,56 @@
     eq(rows.map(x => x.children[3].textContent).join('\n'), r.text);
   });
 
+  // ---- windowed rendering (large documents) ------------------------------
+  const textOf = (html, col) => {
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    return Array.from(div.querySelectorAll('.row')).map(x => x.children[col].textContent);
+  };
+  const bigSample = [
+    'a 10.0.0.1 b', '-----BEGIN PRIVATE KEY-----', 'AAA', '-----END PRIVATE KEY-----', 'host web.corp.local',
+    '', 'crlf 10.0.0.2\r', 'x'.repeat(50) + ' 10.0.0.1 ' + 'y'.repeat(50), 'end',
+  ].join('\n');
+  test('compact spans keep every field', () => {
+    const r = R.redact(bigSample);
+    const c = R.render.compact(r);
+    eq(c.spans.length, r.spans.length);
+    eq(r.spans.map((s, i) => R.render.span(bigSample, c, i)), r.spans);
+    eq(R.render.span(bigSample, c, r.spans.length), null);
+    ok(R.render.compact(c) === c, 'compact is idempotent');
+  });
+  test('rows for any window equal the same lines of the full render', () => {
+    const r = R.render.compact(R.redact(bigSample));
+    const idx = R.render.lineIndex(bigSample, r);
+    eq(idx.count, bigSample.split('\n').length);
+    const full = R.render.sideBySide(bigSample, r);
+    eq(R.render.rows(bigSample, r, idx, 0, idx.count), full);
+    for (const [a, b] of [[0, 1], [2, 4], [3, 9], [8, 9]]) {
+      eq(textOf(R.render.rows(bigSample, r, idx, a, b), 3), textOf(full, 3).slice(a, b), `window ${a}-${b}`);
+      eq(textOf(R.render.rows(bigSample, r, idx, a, b), 2), textOf(full, 2).slice(a, b), `numbers ${a}-${b}`);
+    }
+  });
+  test('line index lengths match the rendered columns', () => {
+    const r = R.render.compact(R.redact(bigSample));
+    const idx = R.render.lineIndex(bigSample, r);
+    const full = R.render.sideBySide(bigSample, r);
+    eq(Array.from(idx.oLen), textOf(full, 1).map(t => t.length));
+    eq(Array.from(idx.rLen), textOf(full, 3).map(t => t.length));
+  });
+  test('long lines are cut at the cap with a marker', () => {
+    const t = 'k ' + 'z'.repeat(30) + ' 10.0.0.1 tail';
+    const r = R.render.compact(R.redact(t));
+    const idx = R.render.lineIndex(t, r);
+    const html = R.render.rows(t, r, idx, 0, 1, 20);
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    const o = div.querySelector('.o');
+    ok(o.querySelector('.more'), 'marker missing');
+    eq(o.textContent.replace(/….*$/, ''), t.slice(0, 20));
+    ok(!o.querySelector('mark'), 'span past the cap rendered');
+    eq(R.render.rows(t, r, idx, 0, 1, 1000), R.render.rows(t, r, idx, 0, 1));
+  });
+
   // ---- filenames ---------------------------------------------------------
   test('filenames', () => {
     eq([

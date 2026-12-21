@@ -60,6 +60,11 @@ With podman, use `podman build --format docker -t redacted .` to keep the `HEALT
   - Placeholders that aren't in the mapping (e.g. from a different file) are listed.
   - Download saves `app.redacted.log → app.restored.log`. Restored text and loaded mappings are kept in memory only.
 - **Profiles.** Settings are kept in the browser's localStorage. Export or import them as JSON to share rules with a team. Document content is never stored.
+- **Large files.** Files of a few hundred MB work:
+  - Redaction runs in a Web Worker, so the page stays responsive. The status bar shows progress and a **Cancel** button.
+  - The side-by-side view only renders the rows on screen. Lines longer than 4,000 characters are cut there, but not in the download.
+  - Text over 5 MB isn't put into the text boxes. Review it in **Side by side** and use **Download** or **Copy**.
+  - Chrome doesn't allow workers on a page opened from disk (`file://`), so there the work runs on the main thread and the page freezes until it's done. Serve the folder (see [Run](#run)) for large files.
 - Light and dark theme.
 
 ## Tests
@@ -78,15 +83,17 @@ google-chrome --headless --dump-dom "file://$PWD/tests/tests.html" | grep -o 'id
 |------|---------|
 | `js/rules.js` | detector definitions |
 | `js/redactor.js` | engine: match → resolve overlaps → allowlist → propagate → number placeholders; `restore()` and mapping parsing (no DOM) |
-| `js/render.js` | side-by-side HTML renderer |
-| `js/app.js` | UI wiring |
+| `js/render.js` | side-by-side HTML renderer: compact spans, line index, rows for any window of lines (no DOM) |
+| `js/worker.js` | runs redaction and restore off the main thread |
+| `js/app.js` | UI wiring, windowed grid |
 | `Dockerfile`, `docker/nginx.conf` | optional static container |
 
 ## Limitations and ideas
 
 - Detection is pattern-based. Plain words (bare short hostnames, usernames like `alice`) are only caught via propagation or terms. Always review before sharing.
 - Version strings such as `1.2.3.4` look like IPv4 addresses and will be redacted.
-- Very large files (tens of MB) are processed on the main thread. A Web Worker and a virtualized grid would help.
+- The whole file is held in memory as one string, so browsers top out at a few hundred MB (Chrome's string limit is about 512 MB). Multi-GB files would need chunked, streaming processing.
+- At about 150 MB the engine takes around 25 s, and a file with over a million unique values pauses the page for about a second while its mapping is handed over from the worker.
 - Ideas:
   - keep placeholder numbering consistent across several files in one session
   - batch redaction of multiple files into a zip
