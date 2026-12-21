@@ -1,0 +1,17 @@
+# kubectl apply -k k8s/
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: redacted
+
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+  - ingress.yaml
+
+images:
+  - name: ghcr.io/stefannyffenegger/redacted
+    newTag: latest   # pin to a version or digest for real deployments
