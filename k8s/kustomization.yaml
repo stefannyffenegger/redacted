@@ -14,4 +14,4 @@ resources:
 
 images:
   - name: ghcr.io/stefannyffenegger/redacted
-    newTag: latest   # pin to a version or digest for real deployments
+    newTag: 1.1.0   # the released version; bump it with package.json

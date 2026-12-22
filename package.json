@@ -1,6 +1,6 @@
 {
   "name": "redacted",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Redact logs and config files locally: in the browser, or from the command line. No dependencies, no network.",
   "license": "UNLICENSED",
   "private": true,
