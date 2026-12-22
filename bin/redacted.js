@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { parseArgs } = require('util');
+const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 
 const USAGE = `Usage:
   redacted [options] [FILE]            redact FILE (or stdin) to stdout
@@ -31,6 +32,9 @@ Redact options:
                          (one pass: stdin is not copied to a temporary file)
       --no-short-hosts   don't redact web01 when web01.corp.local was found
       --list-rules       list the detectors and exit
+  -j, --threads N        worker threads (default: CPU cores - 1, at most 4; 1 = none).
+                         The output is the same for any N. Each thread needs memory
+                         (roughly 300 MB per quarter million distinct values).
   -q, --quiet            no summary or progress on stderr
   -h, --help             show this help
 
@@ -57,6 +61,11 @@ function loadEngine() {
   return ns.Redacted;
 }
 const R = loadEngine();
+
+// Window sizes, for tests only: REDACTED_WINDOW / REDACTED_OVERLAP (characters).
+const SIZES = {};
+if (process.env.REDACTED_WINDOW) SIZES.window = +process.env.REDACTED_WINDOW;
+if (process.env.REDACTED_OVERLAP) SIZES.overlap = +process.env.REDACTED_OVERLAP;
 
 class UsageError extends Error {}
 
@@ -191,11 +200,13 @@ async function redactCommand(args) {
       'no-propagate': { type: 'boolean' },
       'no-short-hosts': { type: 'boolean' },
       'list-rules': { type: 'boolean' },
+      threads: { type: 'string', short: 'j' },
       quiet: { type: 'boolean', short: 'q' },
       help: { type: 'boolean', short: 'h' },
     },
   });
   if (v.help) { process.stdout.write(USAGE + '\n'); return; }
+  if (v.threads !== undefined && !/^[1-9]\d*$/.test(v.threads)) throw new UsageError('--threads needs a number of 1 or more');
   if (v['list-rules']) {
     for (const r of R.rules) process.stdout.write(`${r.id.padEnd(16)} ${(r.enabled ? 'on ' : 'off')}  ${r.type.padEnd(11)} ${r.name}\n`);
     return;
@@ -217,32 +228,48 @@ async function redactCommand(args) {
     enable: v.enable, disable: v.disable, term: v.term, allow: v.allow, template: v.template,
     propagate: !v['no-propagate'], shortHosts: !v['no-short-hosts'],
   });
-  const s = R.stream.create(opts);
-  for (const e of s.errors) process.stderr.write(`redacted: warning: custom pattern ${e.ruleId} skipped: ${e.message}\n`);
-
   let source = input;
   let spool = null;
-  if (!input) {
-    if (s.passes > 1) { spool = await spoolStdin(); source = spool.file; }
-  }
+  if (!input && opts.propagate) { spool = await spoolStdin(); source = spool.file; } // read twice
+
+  // Threads pay off once there are several windows to spread; a small file runs on this thread.
+  const cores = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  // At most 4 by default: each worker holds its own copy of the remembered values (about
+  // 300 MB for a quarter million), and laptops gain little past their physical cores.
+  let threads = v.threads !== undefined ? +v.threads : Math.min(4, Math.max(1, cores - 1));
+  if (v.threads === undefined && source && fs.statSync(source).size < 2 * (SIZES.window || R.stream.DEFAULTS.window)) threads = 1;
+  const s = threads > 1 ? R.stream.coordinator(opts, SIZES) : R.stream.create(opts, SIZES);
+  for (const e of s.errors) process.stderr.write(`redacted: warning: custom pattern ${e.ruleId} skipped: ${e.message}\n`);
+
   const total = source ? fs.statSync(source).size : 0;
   const bar = progress(v.quiet, total);
   const t0 = Date.now();
   const out = output(outFile);
-  for (let p = 1; p <= s.passes; p++) {
-    s.begin();
-    const last = p === s.passes;
-    const label = s.passes > 1 ? `pass ${p}/2` : 'redacting';
-    const tp = Date.now();
-    let bytes = 0;
-    for await (const chunk of source ? readChunks(source) : process.stdin.setEncoding('utf8')) {
-      bytes += Buffer.byteLength(chunk);
-      const o = s.write(chunk);
-      if (last) await write(out.stream, o);
-      bar.tick(label, bytes, tp);
+  const chunks = () => (source ? readChunks(source) : process.stdin.setEncoding('utf8'));
+  let reruns = 0;
+  if (threads > 1) {
+    const workers = pool(threads, { options: Object.assign({}, opts, { rules: undefined, ruleIds: opts.rules.map(r => r.id) }) });
+    try {
+      reruns = await redactParallel(s, workers, chunks, out, bar, threads * 2);
+    } finally {
+      workers.close();
     }
-    const o = s.end();
-    if (last) await write(out.stream, o);
+  } else {
+    for (let p = 1; p <= s.passes; p++) {
+      s.begin();
+      const last = p === s.passes;
+      const label = s.passes > 1 ? `pass ${p}/2` : 'redacting';
+      const tp = Date.now();
+      let bytes = 0;
+      for await (const chunk of chunks()) {
+        bytes += Buffer.byteLength(chunk);
+        const o = s.write(chunk);
+        if (last) await write(out.stream, o);
+        bar.tick(label, bytes, tp);
+      }
+      const o = s.end();
+      if (last) await write(out.stream, o);
+    }
   }
   await out.close();
   bar.done();
@@ -255,6 +282,7 @@ async function redactCommand(args) {
     const size = total || 0;
     process.stderr.write(`redacted: ${n.toLocaleString('en')} redactions, ${s.mappingSize.toLocaleString('en')} unique values` +
       (size ? `, ${(size / 1048576).toFixed(1)} MB` : '') + ` in ${secs.toFixed(1)} s` +
+      (threads > 1 ? ` (${threads} threads${reruns ? `, ${reruns} windows redone` : ''})` : '') +
       (outFile ? ` -> ${outFile}` : '') + (v.mapping ? `; mapping -> ${v.mapping} (contains the original values)` : '') + '\n');
   }
 }
@@ -306,14 +334,117 @@ async function restoreCommand(args) {
   }
 }
 
+// ------------------------------------------------------------------ threads
+// Windows are computed by workers in any order; the coordinator takes them back in order
+// (see coordinator() in js/stream.js), so the output does not depend on the thread count.
+async function redactParallel(c, workers, chunks, out, bar, inFlight) {
+  let reruns = 0;
+  for (let p = 1; p <= c.passes; p++) {
+    c.begin();
+    if (c.needsKnown()) await workers.broadcast({ cmd: 'known', entries: c.knownEntries() });
+    const last = p === c.passes;
+    const label = c.passes > 1 ? `pass ${p}/2` : 'redacting';
+    const tp = Date.now();
+    const queue = [];
+    const dispatch = jobs => {
+      for (const job of jobs) {
+        const promise = workers.run(job);
+        promise.catch(() => {}); // handled when its turn comes
+        queue.push({ job, promise });
+      }
+    };
+    const flush = async keep => {
+      while (queue.length > keep) {
+        const { job, promise } = queue.shift();
+        let r = c.accept(job, await promise);
+        if (r.rerun) {
+          reruns++;
+          r = c.accept(job, await workers.run(job, r.rerun), true);
+        }
+        if (last) await write(out.stream, r.output);
+      }
+    };
+    let bytes = 0;
+    for await (const chunk of chunks()) {
+      bytes += Buffer.byteLength(chunk);
+      dispatch(c.write(chunk));
+      await flush(inFlight);
+      bar.tick(label, bytes, tp);
+    }
+    dispatch(c.end());
+    await flush(0);
+  }
+  return reruns;
+}
+
+function pool(n, data) {
+  const pending = new Map();
+  let nextId = 0;
+  let dead = null; // a worker that crashed (e.g. out of memory) never answers: fail from then on
+  const workers = [];
+  for (let i = 0; i < n; i++) {
+    const w = new Worker(__filename, { workerData: data });
+    w.load = 0;
+    w.on('message', m => {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      w.load--;
+      if (m.error) p.reject(new Error(m.error));
+      else p.resolve(m.result);
+    });
+    w.on('error', e => { dead = e; for (const p of pending.values()) p.reject(e); pending.clear(); });
+    workers.push(w);
+  }
+  const send = (w, msg) => new Promise((resolve, reject) => {
+    if (dead) { reject(dead); return; }
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    w.load++;
+    w.postMessage(Object.assign({ id }, msg));
+  });
+  return {
+    run(job, carry) {
+      let w = workers[0];
+      for (const x of workers) if (x.load < w.load) w = x;
+      return send(w, { cmd: 'run', job, carry });
+    },
+    broadcast: msg => Promise.all(workers.map(w => send(w, msg))),
+    close() { for (const w of workers) w.terminate(); },
+  };
+}
+
+function workerMain() {
+  const options = Object.assign({}, workerData.options);
+  const ids = new Set(options.ruleIds);
+  options.rules = R.rules.filter(r => ids.has(r.id));
+  const ww = R.stream.windowWorker(options);
+  parentPort.on('message', m => {
+    try {
+      if (m.cmd === 'known') {
+        ww.setKnown(m.entries);
+        parentPort.postMessage({ id: m.id, result: true });
+      } else {
+        const result = ww.run(m.job, m.carry);
+        parentPort.postMessage({ id: m.id, result }, [result.spans.buffer]);
+      }
+    } catch (e) {
+      parentPort.postMessage({ id: m.id, error: String((e && e.message) || e) });
+    }
+  });
+}
+
 async function main(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === 'restore') return restoreCommand(rest);
   return redactCommand(argv);
 }
 
-process.stdout.on('error', e => { if (e.code === 'EPIPE') process.exit(0); throw e; });
-main(process.argv.slice(2)).catch(e => {
-  if (e instanceof UsageError || (e.code && String(e.code).startsWith('ERR_PARSE_ARGS'))) fail(`${e.message}\nTry 'redacted --help'.`, 2);
-  fail(e.message, 1);
-});
+if (!isMainThread) {
+  workerMain();
+} else {
+  process.stdout.on('error', e => { if (e.code === 'EPIPE') process.exit(0); throw e; });
+  main(process.argv.slice(2)).catch(e => {
+    if (e instanceof UsageError || (e.code && String(e.code).startsWith('ERR_PARSE_ARGS'))) fail(`${e.message}\nTry 'redacted --help'.`, 2);
+    fail(e.message, 1);
+  });
+}

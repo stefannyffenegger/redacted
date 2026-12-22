@@ -275,6 +275,37 @@
     eq(spans.map(x => [x.origStart, x.origEnd, x.redStart, x.redEnd, x.placeholder]), full.spans.map(x => [x.origStart, x.origEnd, x.redStart, x.redEnd, x.placeholder]));
     ok(spans.every(x => out.slice(x.redStart, x.redEnd) === x.placeholder), 'redStart/redEnd');
   });
+  test('parallel windows (any order, any worker) equal redact()', () => {
+    const clone = x => structuredClone(x); // like crossing a thread boundary
+    let seed = 7;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    for (const opts of [undefined, { propagate: false }, { terms: [{ value: 'acme', type: 'ORG' }], shortHosts: false }]) {
+      for (const sizes of [{ window: 300, overlap: 256 }, { window: 700, overlap: 400 }]) {
+        const c = R.stream.coordinator(opts, sizes);
+        const workers = [R.stream.windowWorker(opts), R.stream.windowWorker(opts)];
+        let out = '';
+        for (let p = 1; p <= c.passes; p++) {
+          c.begin();
+          if (c.needsKnown()) { const e = clone(c.knownEntries()); workers.forEach(w => w.setKnown(e)); }
+          const jobs = [];
+          for (let i = 0; i < streamText.length; i += 97) jobs.push(...c.write(streamText.slice(i, i + 97)));
+          jobs.push(...c.end());
+          const results = new Map();
+          for (const j of jobs.slice().sort(() => rnd() - 0.5)) results.set(j.seq, clone(workers[rnd() < 0.5 ? 0 : 1].run(clone(j))));
+          out = '';
+          for (const j of jobs) {
+            let r = c.accept(j, results.get(j.seq));
+            if (r.rerun) r = c.accept(j, clone(workers[0].run(clone(j), clone(r.rerun))), true);
+            out += r.output;
+          }
+        }
+        const full = R.redact(streamText, opts);
+        eq(out, full.text, 'text');
+        eq(c.mappingObjects(), full.mapping, 'mapping');
+        eq(c.counts, full.counts, 'counts');
+      }
+    }
+  });
   test('terms keep their position after characters whose lowercase is longer', () => {
     eq(R.redact('İstanbul İ acme and ACME', { terms: [{ value: 'acme', type: 'ORG' }] }).text, 'İstanbul İ <ORG_1> and <ORG_1>');
   });

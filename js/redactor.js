@@ -103,7 +103,6 @@
     }
   }
 
-  // Finds literal terms case-insensitively (substring match: over-redacting is the safe side).
   // Lowercase that keeps every character's position: characters whose lowercase form is longer
   // (e.g. "İ" -> "i̇") are left as they are, so offsets in the result match the original.
   function lowerSameLength(s) {
@@ -111,6 +110,7 @@
       : s.replace(/[A-Z]|[^\x00-\x7f]/g, c => { const l = c.toLowerCase(); return l.length === 1 ? l : c; });
   }
 
+  // Finds literal terms case-insensitively (substring match: over-redacting is the safe side).
   function collectTerms(text, lower, terms, out) {
     for (const t of terms) {
       const value = String(t.value || '').trim();
@@ -211,6 +211,15 @@
     }
   }
 
+  // Merges [key, type, ci, priority] entries (another thread's addKnown()) with the same rule.
+  function mergeKnown(known, entries, own) {
+    for (const [key, type, ci, priority] of entries) {
+      const k = known.get(key);
+      if (!k) known.set(own ? own(key) : key, { type, ci, priority });
+      else if (priority > k.priority) Object.assign(k, { type, ci, priority });
+    }
+  }
+
   function isAlnum(code) {
     return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
   }
@@ -226,15 +235,15 @@
     const groups = [];
     for (const ci of [true, false]) {
       const prefixes = new Map(); // first 3 chars -> distinct lengths, longest first
-      const firsts = new Set();   // possible first char codes
+      const firsts = new Uint8Array(65536); // 1 for possible first char codes (checked for every character)
       for (const [key, info] of known) {
         if (info.ci !== ci) continue;
         const p = key.slice(0, 3);
         let lens = prefixes.get(p);
         if (!lens) prefixes.set(p, lens = []);
         if (!lens.includes(key.length)) lens.push(key.length);
-        firsts.add(key.charCodeAt(0));
-        if (ci) firsts.add(key[0].toUpperCase().charCodeAt(0));
+        firsts[key.charCodeAt(0)] = 1;
+        if (ci) firsts[key[0].toUpperCase().charCodeAt(0)] = 1;
       }
       for (const lens of prefixes.values()) lens.sort((a, b) => b - a);
       if (prefixes.size) groups.push({ ci, prefixes, firsts });
@@ -244,7 +253,7 @@
         const n = text.length;
         for (const { ci, prefixes, firsts } of groups) {
           for (let p = 0; p < n; p++) {
-            if (!firsts.has(text.charCodeAt(p)) || (p > 0 && isAlnum(text.charCodeAt(p - 1)))) continue;
+            if (!firsts[text.charCodeAt(p)] || (p > 0 && isAlnum(text.charCodeAt(p - 1)))) continue;
             const pre = ci ? text.substr(p, 3).toLowerCase() : text.substr(p, 3);
             const lens = prefixes.get(pre);
             if (!lens) continue;
@@ -266,6 +275,11 @@
 
   // Placeholder numbering. Entries are kept as parallel arrays (no object per value), so a
   // streamed file with millions of unique values stays small; toObjects() builds the usual mapping.
+  // Spans with the same key share a placeholder.
+  function entryKey(c) {
+    return c.type + '\u0000' + normalize(c.type, c.value, c.ci);
+  }
+
   function numberer(template, own) {
     const byKey = new Map();
     const perType = new Map();
@@ -280,21 +294,24 @@
       get size() { return values.length; },
       // Index of the entry for span c (created on first sight); counts the occurrence.
       entry(c) {
-        const key = c.type + '\u0000' + normalize(c.type, c.value, c.ci);
+        return this.add(entryKey(c), c.type, c.value, 1);
+      },
+      // The same by key (see entryKey), counting n occurrences: for values deduplicated elsewhere.
+      add(key, type, value, n) {
         let i = byKey.get(key);
         if (i === undefined) {
           i = values.length;
           if (i === typeIdx.length) { typeIdx = grow(typeIdx); counts = grow(counts); }
-          let t = typeOf.get(c.type);
-          if (t === undefined) { t = types.length; types.push(c.type); typeOf.set(c.type, t); }
-          const n = (perType.get(c.type) || 0) + 1;
-          perType.set(c.type, n);
+          let t = typeOf.get(type);
+          if (t === undefined) { t = types.length; types.push(type); typeOf.set(type, t); }
+          const number = (perType.get(type) || 0) + 1;
+          perType.set(type, number);
           typeIdx[i] = t;
-          values.push(own ? own(c.value) : c.value);
-          placeholders.push(template.split('{TYPE}').join(c.type).split('{N}').join(String(n)));
+          values.push(own ? own(value) : value);
+          placeholders.push(template.split('{TYPE}').join(type).split('{N}').join(String(number)));
           byKey.set(own ? own(key) : key, i);
         }
-        counts[i]++;
+        counts[i] += n;
         return i;
       },
       placeholder: i => placeholders[i],
@@ -489,7 +506,7 @@
   R.DEFAULT_TEMPLATE = DEFAULT_TEMPLATE;
   R.DEFAULT_ALLOWLIST = DEFAULT_ALLOWLIST;
   R.redact = redact;
-  R.engine = { prepare, detect, resolve, addKnown, propagationMatcher, numberer };
+  R.engine = { prepare, detect, resolve, addKnown, mergeKnown, propagationMatcher, numberer, entryKey };
   R.restore = restore;
   R.restorer = restorer;
   R.parseMapping = parseMapping;
