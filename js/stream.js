@@ -217,7 +217,7 @@
    * (offsets can pass 2^32 in huge files) and, in the writing pass, the window's distinct values,
    * so the coordinator numbers each value once per window instead of once per occurrence.
    */
-  const F = 4; // per span: start, end, rule index, value index (writing pass, owned spans; else -1)
+  const F = 3; // per span: start, end, value index (writing pass, owned spans; else -1)
 
   function coordinator(options, sizes) {
     const st = ordered(options, sizes);
@@ -248,7 +248,7 @@
       accept(job, result, exact) {
         const f = result.spans;
         const n = f.length / F;
-        if (!exact && !carryAgreesPacked(st.carry, f, job, st.size.overlap)) return { rerun: st.carry.map(c => ({ start: c.start, end: c.end })) };
+        if (!exact && !carryAgrees(st.carry, f, job, st.size.overlap)) return { rerun: st.carry.map(c => ({ start: c.start, end: c.end })) };
         const lo = lowerBound(f, n, job.ownedFrom);
         const hi = lowerBound(f, n, job.ownedTo);
         const reach = job.ownedTo - st.size.overlap;
@@ -270,7 +270,7 @@
         let out = '';
         let pos = Math.max(job.ownedFrom, st.skipUntil);
         for (let i = lo; i < hi; i++) {
-          out += text.slice(pos - winStart, f[i * F] - winStart) + placeholders[f[i * F + 3]];
+          out += text.slice(pos - winStart, f[i * F] - winStart) + placeholders[f[i * F + 2]];
           pos = f[i * F + 1];
         }
         if (pos < ownedTo) {
@@ -304,7 +304,7 @@
    * Like the stream itself, this assumes no match is longer than half the overlap: then a carried
    * span that ends more than that before the window's own text cannot affect it, and is skipped.
    */
-  function carryAgreesPacked(carry, f, job, overlap) {
+  function carryAgrees(carry, f, job, overlap) {
     const n = f.length / F;
     for (const c of carry) {
       if (c.end <= job.ownedFrom - overlap / 2) continue;
@@ -333,10 +333,8 @@
       },
       run(job, carry) {
         const accepted = runWindow(ctx, job.write ? matcher : null, job, carry || []);
-        const rules = [];
-        const ruleOf = new Map();
         const f = new Float64Array(accepted.length * F);
-        const result = { spans: f, rules };
+        const result = { spans: f };
         let values = null;
         let valueOf = null;
         if (job.write) {
@@ -346,8 +344,6 @@
         }
         const ruleCounts = new Map(); // in order of first appearance, like the one-thread engine
         accepted.forEach((c, i) => {
-          let r = ruleOf.get(c.ruleId);
-          if (r === undefined) { r = rules.length; rules.push(c.ruleId); ruleOf.set(c.ruleId, r); }
           let v = -1;
           if (job.write && c.start >= job.ownedFrom && c.start < job.ownedTo) {
             const key = E().entryKey(c);
@@ -365,8 +361,7 @@
           }
           f[i * F] = c.start;
           f[i * F + 1] = c.end;
-          f[i * F + 2] = r;
-          f[i * F + 3] = v;
+          f[i * F + 2] = v;
         });
         if (job.write) result.ruleCounts = Array.from(ruleCounts);
         if (!job.write) {

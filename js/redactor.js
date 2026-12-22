@@ -103,7 +103,6 @@
     }
   }
 
-  // Finds literal terms case-insensitively (substring match: over-redacting is the safe side).
   // Lowercase that keeps every character's position: characters whose lowercase form is longer
   // (e.g. "İ" -> "i̇") are left as they are, so offsets in the result match the original.
   function lowerSameLength(s) {
@@ -111,6 +110,7 @@
       : s.replace(/[A-Z]|[^\x00-\x7f]/g, c => { const l = c.toLowerCase(); return l.length === 1 ? l : c; });
   }
 
+  // Finds literal terms case-insensitively (substring match: over-redacting is the safe side).
   function collectTerms(text, lower, terms, out) {
     for (const t of terms) {
       const value = String(t.value || '').trim();
@@ -235,15 +235,15 @@
     const groups = [];
     for (const ci of [true, false]) {
       const prefixes = new Map(); // first 3 chars -> distinct lengths, longest first
-      const firsts = new Set();   // possible first char codes
+      const firsts = new Uint8Array(65536); // 1 for possible first char codes (checked for every character)
       for (const [key, info] of known) {
         if (info.ci !== ci) continue;
         const p = key.slice(0, 3);
         let lens = prefixes.get(p);
         if (!lens) prefixes.set(p, lens = []);
         if (!lens.includes(key.length)) lens.push(key.length);
-        firsts.add(key.charCodeAt(0));
-        if (ci) firsts.add(key[0].toUpperCase().charCodeAt(0));
+        firsts[key.charCodeAt(0)] = 1;
+        if (ci) firsts[key[0].toUpperCase().charCodeAt(0)] = 1;
       }
       for (const lens of prefixes.values()) lens.sort((a, b) => b - a);
       if (prefixes.size) groups.push({ ci, prefixes, firsts });
@@ -253,7 +253,7 @@
         const n = text.length;
         for (const { ci, prefixes, firsts } of groups) {
           for (let p = 0; p < n; p++) {
-            if (!firsts.has(text.charCodeAt(p)) || (p > 0 && isAlnum(text.charCodeAt(p - 1)))) continue;
+            if (!firsts[text.charCodeAt(p)] || (p > 0 && isAlnum(text.charCodeAt(p - 1)))) continue;
             const pre = ci ? text.substr(p, 3).toLowerCase() : text.substr(p, 3);
             const lens = prefixes.get(pre);
             if (!lens) continue;

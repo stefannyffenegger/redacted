@@ -380,6 +380,7 @@ async function redactParallel(c, workers, chunks, out, bar, inFlight) {
 function pool(n, data) {
   const pending = new Map();
   let nextId = 0;
+  let dead = null; // a worker that crashed (e.g. out of memory) never answers: fail from then on
   const workers = [];
   for (let i = 0; i < n; i++) {
     const w = new Worker(__filename, { workerData: data });
@@ -391,10 +392,11 @@ function pool(n, data) {
       if (m.error) p.reject(new Error(m.error));
       else p.resolve(m.result);
     });
-    w.on('error', e => { for (const p of pending.values()) p.reject(e); pending.clear(); });
+    w.on('error', e => { dead = e; for (const p of pending.values()) p.reject(e); pending.clear(); });
     workers.push(w);
   }
   const send = (w, msg) => new Promise((resolve, reject) => {
+    if (dead) { reject(dead); return; }
     const id = nextId++;
     pending.set(id, { resolve, reject });
     w.load++;
