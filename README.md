@@ -4,7 +4,7 @@ A small, browser-only tool for redacting logs and config files before you share 
 Paste text or drop a file. Sensitive values are replaced with consistent placeholders,
 and you can review every change side by side before downloading `name.redacted.ext`.
 
-**Nothing leaves your machine.** There's no server, no build step and no dependencies.
+**Nothing leaves your machine.** There's no server, no dependencies, and nothing to build before using it.
 A strict Content-Security-Policy blocks all network connections.
 
 ## Run
@@ -43,7 +43,9 @@ kubectl apply -k k8s/
 
 ### Command line
 
-`bin/redacted.js` uses the same detectors and engine as the page, but streams the input, so files of any size work. It needs Node 18.3 or newer and has no dependencies. Like the page, it never touches the network.
+The page's **Command line** button offers the tool as a single file, `redacted-cli.js`, with a short how-to: download it and run `node redacted-cli.js --help`. From a clone, use `bin/redacted.js`.
+
+It uses the same detectors and engine as the page, but streams the input, so files of any size work. It needs Node 18.3 or newer and has no dependencies. Like the page, it never touches the network.
 
 ```sh
 node bin/redacted.js app.log > app.redacted.log        # or: npm install -g .  then  redacted app.log
@@ -121,6 +123,7 @@ CLI tests: `npm test` (or `node --test tests/cli.test.js`).
 | `js/worker.js` | runs redaction and restore off the main thread |
 | `js/app.js` | UI wiring, windowed grid |
 | `bin/redacted.js` | command-line tool (Node), streams through `js/stream.js` |
+| `scripts/build-cli.js` | puts the CLI and engine into one file, `download/redacted-cli.js`, which the page links to. Run `npm run build` after changing `bin/` or `js/` and commit the result; a test fails when it's out of date |
 | `Dockerfile`, `docker/nginx.conf` | optional static container |
 
 ## Limitations and ideas

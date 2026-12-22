@@ -14,6 +14,7 @@
     <div class="brand"><span class="logo" aria-hidden="true"><i></i><i></i></span>redacted</div>
     <div class="file-info"><span id="fileName">pasted snippet</span><span id="stats" class="muted"></span></div>
     <div class="actions">
+      <button class="btn" id="btnCli" title="Redact files from a terminal, for very large files and scripts">Command line</button>
       <button class="btn icon" id="btnTheme" title="Toggle dark mode" aria-label="Toggle dark mode">Theme</button>
       <button class="btn icon" id="btnSidebar" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
     </div>
@@ -161,6 +162,33 @@
   <datalist id="typeList">
     <option value="CUSTOM"><option value="HOST"><option value="USER"><option value="ORG"><option value="SECRET"><option value="IP"><option value="PROJECT"><option value="CUSTOMER">
   </datalist>
+
+  <dialog id="cliDialog" class="dialog" aria-labelledby="cliTitle">
+    <div class="dialog-head">
+      <h2 id="cliTitle">Command line</h2>
+      <button class="btn small ghost" id="btnCliClose">Close</button>
+    </div>
+    <p>The same detectors as this page in one script, for files too large for the browser and for use in scripts. It runs on your machine and never uses the network.</p>
+    <ol>
+      <li>Install <b>Node.js 18.3 or newer</b> if you don't have it (check with <code>node --version</code>). Nothing else to install.</li>
+      <li><a class="btn small primary" id="cliDownload" href="download/redacted-cli.js" download="redacted-cli.js">Download redacted-cli.js</a>
+        <span id="cliLocal" class="muted" hidden>You opened this page from disk: the script is already there, in the <code>download</code> folder next to <code>index.html</code>. The button opens it in a new tab.</span></li>
+      <li>Open a terminal in the folder you saved it to and run it:</li>
+    </ol>
+    <dl class="cmds">
+      <dt>Redact a file (writes <code>app.redacted.log</code> next to it)</dt>
+      <dd><code>node redacted-cli.js -O app.log</code><button class="btn small" data-copy-cmd>Copy</button></dd>
+      <dt>Redact the output of another command</dt>
+      <dd><code>kubectl logs deploy/api | node redacted-cli.js &gt; api.redacted.log</code><button class="btn small" data-copy-cmd>Copy</button></dd>
+      <dt>Also save the mapping, to put the original values back later. It contains the originals: keep it private.</dt>
+      <dd><code>node redacted-cli.js -O -m app.mapping.json app.log</code><button class="btn small" data-copy-cmd>Copy</button></dd>
+      <dd><code>node redacted-cli.js restore -m app.mapping.json reply.txt</code><button class="btn small" data-copy-cmd>Copy</button></dd>
+      <dt>Use your settings from this page. <button class="btn small ghost" id="btnCliProfile">Export profile</button></dt>
+      <dd><code>node redacted-cli.js -p redacted-profile.json -O app.log</code><button class="btn small" data-copy-cmd>Copy</button></dd>
+      <dt>All options</dt>
+      <dd><code>node redacted-cli.js --help</code><button class="btn small" data-copy-cmd>Copy</button></dd>
+    </dl>
+  </dialog>
 
   <div id="popover" class="popover" hidden></div>
   <div id="dropOverlay" class="drop-overlay" hidden><div>Drop file to redact</div></div>
