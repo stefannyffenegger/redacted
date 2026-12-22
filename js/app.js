@@ -853,6 +853,23 @@
     root.dataset.theme = dark ? 'light' : 'dark';
     try { localStorage.setItem(THEME_KEY, root.dataset.theme); } catch (e) { /* ignore */ }
   });
+  // Command-line dialog: a plain download link plus commands to copy.
+  $('btnCli').addEventListener('click', () => $('cliDialog').showModal());
+  $('btnCliClose').addEventListener('click', () => $('cliDialog').close());
+  $('cliDialog').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close(); }); // backdrop
+  // On file:// pages browsers ignore the download attribute and would replace this page (and its text).
+  if (location.protocol === 'file:') {
+    $('cliDownload').target = '_blank';
+    $('cliDownload').rel = 'noopener';
+    $('cliLocal').hidden = false;
+  }
+  $('btnCliProfile').addEventListener('click', () => $('btnProfileExport').click());
+  document.querySelectorAll('[data-copy-cmd]').forEach(btn => btn.addEventListener('click', async () => {
+    await copyText(btn.previousElementSibling.textContent);
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+  }));
+
   $('btnSidebar').addEventListener('click', () => document.body.classList.toggle('no-sidebar'));
 
   // Grid: hover links the original and placeholder, click shows details.

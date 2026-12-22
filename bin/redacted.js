@@ -51,16 +51,19 @@ Exit status: 0 ok, 1 error, 2 bad usage.`;
 
 // ------------------------------------------------------------------ engine
 // The engine files are browser scripts that attach to `window.Redacted`; give them their own object.
+// BEGIN ENGINE (scripts/build-cli.js puts the files themselves here)
+const ENGINE_FILES = ['rules', 'redactor', 'render', 'stream'];
 function loadEngine() {
   const ns = {};
   ns.window = ns;
-  for (const f of ['rules', 'redactor', 'render', 'stream']) {
+  for (const f of ENGINE_FILES) {
     const file = path.join(__dirname, '..', 'js', f + '.js');
     new Function('window', 'self', fs.readFileSync(file, 'utf8'))(ns, ns);
   }
   return ns.Redacted;
 }
 const R = loadEngine();
+// END ENGINE
 
 // Window sizes, for tests only: REDACTED_WINDOW / REDACTED_OVERLAP (characters).
 const SIZES = {};

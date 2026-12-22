@@ -165,3 +165,19 @@ test('--help and --list-rules', () => {
   assert.strictEqual(l.status, 0);
   for (const r of R.rules) assert.match(l.stdout, new RegExp('^' + r.id + ' ', 'm'));
 });
+
+test('download/redacted-cli.js is up to date and works on its own', () => {
+  const { build, OUT } = require('../scripts/build-cli.js');
+  assert.ok(fs.readFileSync(OUT, 'utf8') === build(), 'out of date: run `npm run build` and commit the result');
+  // Alone in another folder, with and without worker threads.
+  const dir = fs.mkdtempSync(path.join(tmp, 'single-'));
+  const cli = path.join(dir, 'redacted-cli.js');
+  fs.copyFileSync(OUT, cli);
+  const text = sample('app.log');
+  const input = file('single.log', text);
+  for (const j of ['1', '2']) {
+    const r = spawnSync(process.execPath, [cli, '-q', '-j', j, input], { cwd: dir, encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(r.stdout, R.redact(text).text);
+  }
+});
